@@ -1,0 +1,17 @@
+# DataMigrator dependencies (Windows + Linux)
+# Install:  python -m pip install -r DataMigrator_requirements.txt
+sqlalchemy
+pandas
+psycopg2-binary      # PostgreSQL
+pymysql              # MySQL
+oracledb             # Oracle (thin mode - no Oracle client needed)
+openpyxl             # Excel (.xlsx)
+pyodbc               # SQL Server (also needs the OS "ODBC Driver 17/18 for SQL Server")
+
+# ---- Linux quick start ----
+#   sudo apt install python3 python3-pip python3-tk      # tk = the GUI
+#   python3 -m pip install -r DataMigrator_requirements.txt
+#   python3 DataMigrator.py
+#
+# ---- Windows ----
+#   double-click DataMigrator.bat   (or: python DataMigrator.py)
