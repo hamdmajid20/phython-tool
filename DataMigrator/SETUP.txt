@@ -1,0 +1,50 @@
+====================================================================
+ DataMigrator - setup on a new laptop (Windows or Linux)
+====================================================================
+
+WHAT TO COPY
+  Copy this whole folder ("Migration tool pythan") to the new laptop.
+
+REQUIRED
+  1) Python 3 (3.10 - 3.13) WITH Tkinter
+       Windows: install from python.org, tick "Add Python to PATH".
+                (Tkinter is included with the standard installer.)
+       Linux:   sudo apt install python3 python3-pip python3-tk
+
+  2) Python packages:
+       python -m pip install -r DataMigrator_requirements.txt
+
+  3) PostgreSQL client tools (pg_dump, pg_restore, psql)
+       Install PostgreSQL (any version) - the tool AUTO-DETECTS the
+       installed version, so no path editing is needed.
+       Windows: the PostgreSQL installer puts them in
+                C:\Program Files\PostgreSQL\<version>\bin
+       Linux:   sudo apt install postgresql-client
+
+  4) Network access to your SOURCE and TARGET databases
+       (e.g. VPN or the SSM tunnel for a private Aurora/RDS).
+
+OPTIONAL (only if you use those engines)
+       MySQL       -> pymysql        (already in requirements)
+       Oracle      -> oracledb       (already in requirements)
+       SQL Server  -> pyodbc + OS "ODBC Driver 17/18 for SQL Server"
+       Excel files -> openpyxl       (already in requirements)
+
+RUN IT
+       Windows: double-click  DataMigrator.vbs   (no console window)
+                or:           python DataMigrator.py
+       Linux:   python3 DataMigrator.py
+
+QUICK CHECK (new laptop is ready if these all succeed)
+       python --version
+       python -c "import tkinter, sqlalchemy, pandas, psycopg2; print('deps OK')"
+       pg_dump --version
+       psql --version
+
+NOTES
+  - No credentials are stored in the program. You type each system's
+    connection into the SOURCE / TARGET panels; the last-used
+    host/port/db/user (NOT the password) is remembered in _last_conn.json.
+  - The launcher (DataMigrator.vbs) auto-detects the newest installed
+    Python. If needed you can always just run: python DataMigrator.py
+====================================================================

@@ -1,0 +1,200 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tracking Pro - Dashboard</title>
+<style>
+  *{box-sizing:border-box} body{margin:0;font:14px/1.5 "Segoe UI",Arial,sans-serif;background:#0f1626;color:#e6e6ec}
+  header{display:flex;align-items:center;justify-content:space-between;background:#182135;padding:12px 22px;border-bottom:1px solid #2b3552}
+  header h1{font-size:18px;margin:0;letter-spacing:.5px}
+  header a{color:#9fb0d8;text-decoration:none;font-size:13px} header a:hover{color:#fff}
+  .wrap{display:flex;min-height:calc(100vh - 49px)}
+  nav{width:180px;background:#141b2e;border-right:1px solid #2b3552;padding:14px 0}
+  nav button{display:block;width:100%;text-align:left;padding:11px 22px;background:none;border:0;color:#9fb0d8;font-size:14px;cursor:pointer}
+  nav button.active,nav button:hover{background:#1f2a44;color:#fff;border-left:3px solid #4c8dff}
+  main{flex:1;padding:22px 26px;overflow:auto}
+  .cards{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:22px}
+  .kpi{flex:1;min-width:150px;background:#182135;border:1px solid #2b3552;border-radius:12px;padding:16px 18px}
+  .kpi .n{font-size:30px;font-weight:700} .kpi .l{color:#8fa0c8;font-size:13px;margin-top:2px}
+  .kpi.on .n{color:#37d67a}.kpi.off .n{color:#ff5b5b}.kpi.act .n{color:#4c8dff}.kpi.idle .n{color:#f2c14e}
+  .bar{display:flex;gap:10px;align-items:center;margin-bottom:14px}
+  input.search{padding:9px 12px;border-radius:8px;border:1px solid #33406a;background:#121a30;color:#e6e6ec;width:280px}
+  table{width:100%;border-collapse:collapse;background:#141b2e;border:1px solid #2b3552;border-radius:10px;overflow:hidden}
+  th,td{padding:10px 12px;text-align:left;border-bottom:1px solid #212c46;font-size:13px}
+  th{background:#1b243c;color:#9fb0d8;font-weight:600} tr:hover td{background:#1a2238}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;vertical-align:middle}
+  .s-active .dot{background:#37d67a}.s-idle .dot{background:#f2c14e}.s-offline .dot{background:#ff5b5b}.s-online .dot{background:#37d67a}
+  .s-active{color:#37d67a}.s-idle{color:#f2c14e}.s-offline{color:#ff5b5b}
+  .clk{cursor:pointer} .muted{color:#7f8db0}
+  .usebar{height:8px;border-radius:4px;background:#4c8dff;margin-top:3px}
+  /* modal */
+  .modal{position:fixed;inset:0;background:rgba(6,10,20,.7);display:none;align-items:flex-start;justify-content:center;padding:40px}
+  .modal.open{display:flex}
+  .sheet{background:#151d31;border:1px solid #2b3552;border-radius:14px;width:820px;max-width:96%;max-height:88vh;overflow:auto;padding:22px 24px}
+  .sheet h2{margin:0 0 2px} .grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:14px}
+  .panel{background:#101827;border:1px solid #23304e;border-radius:10px;padding:12px 14px}
+  .panel h3{margin:0 0 8px;font-size:13px;color:#9fb0d8;text-transform:uppercase;letter-spacing:.5px}
+  .tl li{margin:0 0 4px;list-style:none} .tl .t{color:#6fd0ff;font-variant-numeric:tabular-nums;margin-right:10px}
+  .x{float:right;cursor:pointer;color:#8fa0c8;font-size:22px;line-height:1}
+  .blue{color:#4c8dff}
+</style></head>
+<body>
+  <header>
+    <h1>🟢 Tracking Pro</h1>
+    <div><span class="muted">{{ user }}</span> &nbsp;|&nbsp; <a href="/logout">Logout</a></div>
+  </header>
+  <div class="wrap">
+    <nav>
+      <button class="active" data-tab="dash">Dashboard</button>
+      <button data-tab="reports">Reports</button>
+    </nav>
+    <main>
+      <!-- DASHBOARD -->
+      <section id="tab-dash">
+        <div class="cards">
+          <div class="kpi on"><div class="n" id="k-online">-</div><div class="l">Online Users</div></div>
+          <div class="kpi off"><div class="n" id="k-offline">-</div><div class="l">Offline Users</div></div>
+          <div class="kpi act"><div class="n" id="k-active">-</div><div class="l">Active Users</div></div>
+          <div class="kpi idle"><div class="n" id="k-idle">-</div><div class="l">Idle Users</div></div>
+        </div>
+        <div class="bar">
+          <input class="search" id="search" placeholder="Search employee, computer, IP...">
+          <span class="muted" id="upd"></span>
+        </div>
+        <table>
+          <thead><tr><th>Name</th><th>Computer</th><th>IP Address</th><th>Status</th><th>Current App</th><th>Duration</th></tr></thead>
+          <tbody id="rows"><tr><td colspan="6" class="muted">loading...</td></tr></tbody>
+        </table>
+        <p class="muted" style="margin-top:14px;font-size:12px">🟢 Active &nbsp; 🟡 Idle &nbsp; 🔴 Offline &nbsp; 🔵 Database session &nbsp;&mdash;&nbsp;
+           App name &amp; window title &amp; idle time only. No keystrokes, screenshots, or passwords.</p>
+      </section>
+      <!-- REPORTS -->
+      <section id="tab-reports" style="display:none">
+        <h2>Daily Report <span class="muted" style="font-size:13px">(today)</span></h2>
+        <div class="bar"><button onclick="exportCsv()" class="search" style="cursor:pointer;width:auto">Export CSV</button></div>
+        <table>
+          <thead><tr><th>Employee</th><th>Working Hours</th><th>Idle Hours</th><th>Applications Used</th><th>Last Login</th></tr></thead>
+          <tbody id="rep"><tr><td colspan="5" class="muted">loading...</td></tr></tbody>
+        </table>
+      </section>
+    </main>
+  </div>
+
+  <!-- employee detail modal -->
+  <div class="modal" id="modal"><div class="sheet" id="sheet"></div></div>
+
+<script>
+const $=id=>document.getElementById(id);
+function esc(s){return (s||'').toString().replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+
+async function loadSummary(){
+  const s=await (await fetch('/api/summary')).json();
+  $('k-online').textContent=s.online; $('k-offline').textContent=s.offline;
+  $('k-active').textContent=s.active; $('k-idle').textContent=s.idle;
+}
+async function loadEmployees(){
+  const q=encodeURIComponent($('search').value||'');
+  const list=await (await fetch('/api/employees?q='+q)).json();
+  $('rows').innerHTML = list.length ? list.map(r=>`
+    <tr class="clk" onclick="openEmp(${r.id})">
+      <td>${esc(r.name)}</td><td>${esc(r.hostname)}</td><td>${esc(r.ip)}</td>
+      <td class="s-${r.status}"><span class="dot"></span>${r.status}</td>
+      <td>${esc(r.current_app)}</td><td>${esc(r.duration)}</td>
+    </tr>`).join('') : '<tr><td colspan="6" class="muted">No devices reporting yet. Start an agent.</td></tr>';
+  const d=new Date(); $('upd').textContent='updated '+d.toLocaleTimeString();
+}
+async function openEmp(id){
+  const e=await (await fetch('/api/employee/'+id)).json();
+  const maxsec=Math.max(1,...e.app_usage.map(a=>a.seconds));
+  $('sheet').innerHTML=`
+    <span class="x" onclick="closeM()">&times;</span>
+    <h2>${esc(e.name)}</h2>
+    <div class="muted">${esc(e.hostname)} &middot; ${esc(e.ip)} &middot; ${esc(e.department||'-')} &middot;
+      <span class="s-${e.status}"><span class="dot"></span>${e.status}</span></div>
+    <div class="cards" style="margin-top:14px">
+      <div class="kpi"><div class="n">${e.working_time||'0m'}</div><div class="l">Working Time (today)</div></div>
+      <div class="kpi"><div class="n">${e.idle_time||'0m'}</div><div class="l">Idle Time</div></div>
+    </div>
+    <div class="grid2">
+      <div class="panel"><h3>Activity Timeline</h3><ul class="tl" style="padding:0;margin:0">
+        ${e.timeline.length?e.timeline.map(t=>`<li><span class="t">${t.time}</span>${esc(t.app)}</li>`).join(''):'<li class="muted">no activity yet</li>'}
+      </ul></div>
+      <div class="panel"><h3>Application Usage</h3>
+        ${e.app_usage.length?e.app_usage.map(a=>`<div style="margin-bottom:9px">
+           <div style="display:flex;justify-content:space-between"><span>${esc(a.app)}</span><span class="muted">${a.time}</span></div>
+           <div class="usebar" style="width:${Math.round(100*a.seconds/maxsec)}%"></div></div>`).join(''):'<span class="muted">no usage yet</span>'}
+      </div>
+    </div>
+    <div class="panel" style="margin-top:18px"><h3>Database Sessions <span class="blue">&#9679;</span></h3>
+      <table><thead><tr><th>Database</th><th>Environment</th><th>Login</th><th>Disconnect</th><th>Duration</th></tr></thead>
+      <tbody>${e.db_sessions.length?e.db_sessions.map(x=>`<tr><td>${esc(x.database)}</td><td>${esc(x.environment)}</td>
+        <td>${esc(x.login)}</td><td>${esc(x.disconnect)}</td><td>${esc(x.duration)}</td></tr>`).join(''):
+        '<tr><td colspan="5" class="muted">no sessions recorded (feed these from your DB logs / approved tools)</td></tr>'}</tbody></table>
+    </div>
+    <div class="panel" style="margin-top:18px">
+      <h3 style="display:flex;align-items:center;gap:10px">Activity History
+        <input type="date" id="histDate" style="margin-left:auto;padding:4px 8px;border-radius:6px;border:1px solid #33406a;background:#121a30;color:#e6e6ec">
+        <button onclick="loadHistory(${id})" style="padding:4px 12px;border:0;border-radius:6px;background:#2e5da8;color:#fff;cursor:pointer">Load</button>
+        <button onclick="exportHistory()" style="padding:4px 12px;border:0;border-radius:6px;background:#3a4668;color:#fff;cursor:pointer">Export CSV</button>
+      </h3>
+      <div id="histBox" class="muted">loading history...</div>
+    </div>`;
+  $('modal').classList.add('open');
+  $('histDate').value = new Date().toISOString().slice(0,10);
+  loadHistory(id);
+}
+
+let histCache=[], histName='';
+async function loadHistory(id){
+  const date=$('histDate') ? $('histDate').value : '';
+  const h=await (await fetch(`/api/employee/${id}/history?date=${date}`)).json();
+  histCache=h.history; histName=h.name;
+  $('histBox').innerHTML = h.history.length ? `
+    <div class="muted" style="margin-bottom:6px">${h.count} activities on ${h.date} — window titles show exactly what was on screen</div>
+    <table><thead><tr><th>Time</th><th>Application</th><th>Window / Title (what they were doing)</th><th>State</th><th>Duration</th></tr></thead>
+    <tbody>${h.history.map(r=>`<tr>
+      <td class="blue" style="white-space:nowrap">${r.start}–${r.end}</td>
+      <td>${esc(r.app)}</td><td>${esc(r.title)||'<span class=muted>—</span>'}</td>
+      <td class="s-${r.state}"><span class="dot"></span>${r.state}</td>
+      <td>${esc(r.duration)}</td></tr>`).join('')}</tbody></table>`
+    : `<span class="muted">No activity recorded on this date.</span>`;
+}
+function exportHistory(){
+  if(!histCache.length){return;}
+  const head=['Start','End','Application','Window Title','State','Duration'];
+  const lines=[head.join(',')].concat(histCache.map(r=>
+    [r.start,r.end,r.app,'"'+(r.title||'').replace(/"/g,'""')+'"',r.state,r.duration].join(',')));
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/csv'}));
+  a.download=`activity_${histName}_${$('histDate').value}.csv`; a.click();
+}
+function closeM(){$('modal').classList.remove('open');}
+$('modal').addEventListener('click',e=>{if(e.target.id==='modal')closeM();});
+
+let repCache=[];
+async function loadReports(){
+  repCache=await (await fetch('/api/reports/daily')).json();
+  $('rep').innerHTML = repCache.length ? repCache.map(r=>`<tr><td>${esc(r.employee)}</td><td>${esc(r.working)}</td>
+    <td>${esc(r.idle)}</td><td>${esc(r.apps)}</td><td>${esc(r.last_login)}</td></tr>`).join('')
+    : '<tr><td colspan="5" class="muted">no data yet</td></tr>';
+}
+function exportCsv(){
+  const head=['Employee','Working','Idle','Applications','Last Login'];
+  const lines=[head.join(',')].concat(repCache.map(r=>[r.employee,r.working,r.idle,'"'+r.apps+'"',r.last_login].join(',')));
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/csv'}));
+  a.download='daily_report.csv'; a.click();
+}
+
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('nav button').forEach(x=>x.classList.remove('active'));
+  b.classList.add('active');
+  const t=b.dataset.tab;
+  $('tab-dash').style.display = t==='dash'?'':'none';
+  $('tab-reports').style.display = t==='reports'?'':'none';
+  if(t==='reports') loadReports();
+});
+$('search').addEventListener('input',()=>loadEmployees());
+
+function tick(){ loadSummary(); loadEmployees(); }
+tick(); setInterval(tick, 15000);
+</script>
+</body></html>

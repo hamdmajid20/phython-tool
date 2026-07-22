@@ -1,0 +1,30 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tracking Pro - Login</title>
+<style>
+  *{box-sizing:border-box} body{margin:0;font:15px/1.5 "Segoe UI",Arial,sans-serif;
+    background:linear-gradient(135deg,#1e2a4a,#0f1626);height:100vh;display:flex;align-items:center;justify-content:center;color:#e6e6ec}
+  .card{background:#1c2438;border:1px solid #2b3552;border-radius:14px;padding:34px 32px;width:360px;box-shadow:0 20px 60px rgba(0,0,0,.4)}
+  h1{margin:0 0 4px;font-size:22px;letter-spacing:.5px;text-align:center}
+  .tag{color:#8fa0c8;text-align:center;margin-bottom:24px;font-size:13px}
+  label{display:block;font-size:12px;color:#9fb0d8;margin:14px 0 4px}
+  input{width:100%;padding:11px 12px;border-radius:8px;border:1px solid #33406a;background:#121a30;color:#e6e6ec;font-size:14px}
+  input:focus{outline:none;border-color:#4c8dff}
+  button{width:100%;margin-top:22px;padding:12px;border:0;border-radius:8px;background:#2e7d5b;color:#fff;font-weight:700;font-size:15px;cursor:pointer}
+  button:hover{background:#256a4c}
+  .err{background:#3a1f22;color:#ff9a9a;border:1px solid #5a2b30;padding:9px 12px;border-radius:8px;margin-top:16px;font-size:13px}
+  .ver{text-align:center;color:#5f6d90;margin-top:20px;font-size:12px}
+</style></head>
+<body>
+  <form class="card" method="post">
+    <h1>TRACKING PRO</h1>
+    <div class="tag">Admin Console</div>
+    {% if error %}<div class="err">{{ error }}</div>{% endif %}
+    <label>Username</label>
+    <input name="username" autofocus autocomplete="username">
+    <label>Password</label>
+    <input name="password" type="password" autocomplete="current-password">
+    <button type="submit">LOGIN</button>
+    <div class="ver">Version 1.0</div>
+  </form>
+</body></html>

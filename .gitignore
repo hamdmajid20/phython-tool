@@ -1,0 +1,26 @@
+# Never commit secrets, credentials, databases, or build artifacts
+__pycache__/
+*.pyc
+*.db
+*.dump
+*.sql
+*.exe
+
+# connection / credential / config files (hold passwords or tokens)
+_last_conn.json
+_resume_state.json
+config.json
+agent_config.json
+devices.json
+watchlist.json
+team.json
+
+# per-employee agent packages (contain the agent token)
+deploy/
+
+# generated output
+report.html
+report.csv
+presence.db
+tracking.db
+tracking_pro.db

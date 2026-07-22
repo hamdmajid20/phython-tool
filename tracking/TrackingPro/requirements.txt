@@ -1,0 +1,11 @@
+# Tracking Pro
+# Server:
+flask
+sqlalchemy
+werkzeug
+psycopg2-binary        # only needed if you use PostgreSQL (recommended) instead of the default SQLite
+
+# Agent: uses only the Python standard library (no packages needed) on Windows.
+
+# Install (server machine):
+#   python -m pip install -r requirements.txt
