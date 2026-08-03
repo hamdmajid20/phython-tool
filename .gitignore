@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+_last_conn.json
+_resume_state.json
+*.dump
+*.exe

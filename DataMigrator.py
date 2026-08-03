@@ -27,10 +27,25 @@ ALL_ENGINES  = DB_ENGINES + FILE_ENGINES
 PREVIEW_ROWS = 100
 MAX_SHOW     = 10000   # display cap for "Count & Show ALL data"
 
+_PGTOOL_CACHE={}
 def _pgtool(name):
-    for p in [rf"C:\Program Files\PostgreSQL\17\bin\{name}.exe", f"/usr/lib/postgresql/16/bin/{name}", f"/usr/bin/{name}"]:
-        if os.path.exists(p): return p
-    return name
+    """Locate a PostgreSQL client tool (pg_dump/pg_restore/psql) - AUTO-DETECTS the installed version,
+    so it works on any laptop regardless of which PostgreSQL version is installed."""
+    if name in _PGTOOL_CACHE: return _PGTOOL_CACHE[name]
+    import glob, shutil
+    cands=[]
+    # Windows: newest installed version first (…\PostgreSQL\<ver>\bin)
+    for base in (r"C:\Program Files\PostgreSQL", r"C:\Program Files (x86)\PostgreSQL"):
+        cands += sorted(glob.glob(base+rf"\*\bin\{name}.exe"),
+                        key=lambda p: p.lower(), reverse=True)
+    # Linux: any installed version, then the usual spots
+    cands += sorted(glob.glob(f"/usr/lib/postgresql/*/bin/{name}"), reverse=True)
+    cands += [f"/usr/bin/{name}", f"/usr/local/bin/{name}"]
+    for p in cands:
+        if os.path.exists(p): _PGTOOL_CACHE[name]=p; return p
+    onpath=shutil.which(name) or shutil.which(name+'.exe')   # anything on PATH
+    _PGTOOL_CACHE[name]=onpath or name
+    return _PGTOOL_CACHE[name]
 def _pgrestore(): return _pgtool('pg_restore')
 
 def is_oracle_sql(path):
@@ -85,11 +100,12 @@ def restore_dump(dump_file, tgt, section, log):
         else:    log(f"restore finished OK (exit {p.returncode}).")
     except Exception as ex: log(f"restore error: {ex}")
 
-def pg_dump_restore(src_cfg, tgt_cfg, target_db, log, cancel=None, with_data=True, schemas=None):
+def pg_dump_restore(src_cfg, tgt_cfg, target_db, log, cancel=None, with_data=True, schemas=None, proc_holder=None, tables=None):
     """COMPLETE PostgreSQL -> PostgreSQL copy via pg_dump | pg_restore.
     Captures EVERYTHING: tables (incl. PARTITIONED tables + all partitions), data, sequences,
     functions/procedures, triggers, custom types, indexes, constraints, defaults.
-    schemas=[...] limits to those schemas (pg_dump -n). Returns True on success."""
+    schemas=[...] limits to those schemas (pg_dump -n). tables=['schema.table',...] limits to those
+    tables with FULL fidelity (all indexes/constraints/defaults). Returns True on success."""
     import subprocess, tempfile
     pgdump=_pgtool('pg_dump'); pgrestore=_pgtool('pg_restore')
     if not create_database(tgt_cfg, target_db, log): return False
@@ -100,13 +116,22 @@ def pg_dump_restore(src_cfg, tgt_cfg, target_db, log, cancel=None, with_data=Tru
           '-Fc','--no-owner','--no-privileges','-f',dumpfile]
     if not with_data: dcmd.append('--schema-only')
     for s in (schemas or []): dcmd += ['-n', s]      # limit to specific schema(s)
-    scope = ("schema(s) "+", ".join(schemas)) if schemas else "whole database"
-    log(f"pg_dump '{src_cfg['db']}' [{scope}]  ({'ALL objects + data' if with_data else 'ALL objects, no data'}: tables incl. partitions, sequences, functions, triggers, types, indexes)...")
+    for t in (tables or []):  dcmd += ['-t', t]      # limit to specific table(s) - full DDL incl. indexes
+    scope = ("table(s) "+", ".join(tables)) if tables else (("schema(s) "+", ".join(schemas)) if schemas else "whole database")
+    log(f"pg_dump '{src_cfg['db']}' [{scope}]  ({'ALL objects + data' if with_data else 'ALL objects, no data'}: incl. indexes, constraints, defaults, sequences)...")
     try:
         p=subprocess.run(dcmd, env=senv, capture_output=True, text=True)
     except Exception as ex: log(f"pg_dump could not run: {ex}"); return False
     if p.returncode!=0:
-        log("pg_dump ERROR: "+((p.stderr or '').strip()[:600])); return False
+        err=(p.stderr or '').strip(); log("pg_dump ERROR: "+err[:600])
+        low=err.lower()
+        if 'out of shared memory' in low or 'max_locks_per_transaction' in low:
+            log("HINT: the SOURCE database has too many tables/partitions to lock in one pg_dump transaction.")
+            log("      FIX on the SOURCE server, then RESTART PostgreSQL:")
+            log("        ALTER SYSTEM SET max_locks_per_transaction = 512;   (or higher for very partitioned DBs)")
+            log("      Tip: if the TARGET already has the objects, use 'Resume Migration' instead - it copies")
+            log("      table-by-table via COPY and does NOT take the big pg_dump lock, so it avoids this error.")
+        return False
     if cancel and cancel():
         try: os.remove(dumpfile)
         except Exception: pass
@@ -115,29 +140,234 @@ def pg_dump_restore(src_cfg, tgt_cfg, target_db, log, cancel=None, with_data=Tru
     log(f"dump ready ({round(sz/1e6,1)} MB). Restoring into '{target_db}' ...")
     rcmd=[pgrestore,'-h',_norm_host(tgt_cfg['host']),'-p',str(tgt_cfg['port']),'-U',tgt_cfg['user'],'-d',target_db,
           '--no-owner','--no-privileges','-v',dumpfile]
-    errs=0; rc=1
+    errs=0; already=0; fkskip=0; rc=1; err_msgs=[]; fk_parents=set()
+    cur_err=None; cur_ctx=[]
+    def _classify():
+        nonlocal errs, already, fkskip, cur_err, cur_ctx
+        if cur_err is None: return
+        low=cur_err.lower(); ctx=" ".join(cur_ctx).lower()
+        is_fk = ('foreign key' in ctx) or ('add constraint' in ctx and 'references' in ctx)
+        # benign "the object is effectively already there" cases -> count as already-existed, not a failure
+        if ('already exists' in low) or ('multiple primary keys' in low) or ('already has a primary key' in low):
+            already+=1
+            if already<=50 or already%1000==0:
+                m=re.search(r'"([^"]+)" (?:already exists|are not allowed)', cur_err) or re.search(r'table "([^"]+)"', cur_err)
+                log(f"  already present (skipped): {m.group(1) if m else 'object'}")
+        elif ('does not exist' in low) and is_fk:
+            # benign for a single-table migration: the FK's PARENT table just isn't on the target
+            fkskip+=1
+            m=re.search(r'"([^"]+)" does not exist', cur_err); par=m.group(1) if m else 'a table'
+            fk_parents.add(par)
+            log(f"  FK not added: references {par} (not on target). The table + its indexes DID migrate.")
+        else:
+            errs+=1; err_msgs.append(cur_err); log("  "+cur_err[:160])
+        cur_err=None; cur_ctx=[]
     try:
         pr=subprocess.Popen(rcmd, env=tenv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        if proc_holder is not None: proc_holder['p']=pr        # let a Stop button kill it instantly
         for line in pr.stdout:
             line=line.rstrip()
             if not line: continue
             low=line.lower()
-            if 'error' in low: errs+=1; log("  "+line[:160])
-            elif line.startswith('pg_restore:') and 'creating ' in low:
-                obj=line.split('creating',1)[-1].strip().replace('"','')
-                log(f"creating: {obj[:110]}")
+            if low.startswith('pg_restore: error') or low.startswith('error:'):
+                _classify(); cur_err=line                      # start a new error (classified once its context is read)
+            elif line.startswith('pg_restore:'):
+                _classify()                                    # previous error's context ended
+                if 'creating ' in low:
+                    obj=line.split('creating',1)[-1].strip().replace('"',''); log(f"creating: {obj[:110]}")
+            elif cur_err is not None:
+                cur_ctx.append(line)                           # 'Command was: ... FOREIGN KEY ...' context of the error
             if cancel and cancel():
                 try: pr.terminate()
                 except Exception: pass
-                log("** cancelled during restore **"); break
+                log("** stopped during restore **"); break
+        _classify()
         rc=pr.wait()
     except Exception as ex:
         log(f"pg_restore could not run: {ex}"); return False
     finally:
+        if proc_holder is not None: proc_holder.pop('p', None)
         try: os.remove(dumpfile)
         except Exception: pass
-    log(f"pg_restore finished (exit {rc}, {errs} error line(s)).")
-    return (rc==0)
+    if already: log(f"{already} object(s) already existed on the target and were skipped.")
+    if fkskip:
+        log(f"{fkskip} foreign key(s) were NOT created because their parent table(s) [{', '.join(sorted(fk_parents))}] are not on the target.")
+        log("     -> The table(s) + indexes migrated fine. Migrate the parent table (or the whole schema) if you need the FK enforced.")
+    log(f"pg_restore finished (exit {rc}, {errs} real error(s)" + (f", {already} already-existed" if already else "") + (f", {fkskip} FK skipped" if fkskip else "") + ").")
+    # non-FK dependency hints (function/type)
+    blob=" ".join(err_msgs).lower()
+    if errs:
+        if 'function' in blob and 'does not exist' in blob:
+            log("WHY: a TRIGGER on this table calls a FUNCTION that isn't on the target. Migrate the function (or whole schema) first.")
+        elif 'type' in blob and 'does not exist' in blob:
+            log("WHY: this table uses a custom TYPE/enum not on the target. Migrate that type (or whole schema) first.")
+    return (errs==0)   # already-exists and FK-to-missing-parent are benign skips, not failures
+
+def _target_existing_objects(tgt_cfg, schemas, log):
+    """Query the TARGET catalog for every object that ALREADY exists, so incremental migration can
+    skip them entirely (never attempt to re-create or alter them). Returns a dict of name-sets."""
+    from sqlalchemy import text
+    sets={'rel':set(),'idx':set(),'con':set(),'trg':set(),'fn':set(),'typ':set()}
+    if schemas: whr="n.nspname = ANY(:sc)"; params={'sc':list(schemas)}
+    else:       whr="n.nspname NOT IN ('pg_catalog','information_schema','pg_toast') AND n.nspname NOT LIKE 'pg_temp%%' AND n.nspname NOT LIKE 'pg_toast%%'"; params={}
+    q={
+      'rel':f"SELECT n.nspname,c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p','v','m','S','f') AND {whr}",
+      'idx':f"SELECT n.nspname,c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('i','I') AND {whr}",
+      'con':f"SELECT n.nspname,con.conname FROM pg_constraint con JOIN pg_namespace n ON n.oid=con.connamespace WHERE {whr}",
+      'trg':f"SELECT n.nspname,t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE NOT t.tgisinternal AND {whr}",
+      'fn' :f"SELECT n.nspname,p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE {whr}",
+      'typ':f"SELECT n.nspname,t.typname FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE t.typtype IN ('c','e','d','r') AND {whr}",
+    }
+    e=make_engine(tgt_cfg)
+    try:
+        with e.connect() as c:
+            for k,sql in q.items():
+                try:
+                    for row in c.execute(text(sql), params): sets[k].add((row[0], row[1]))
+                except Exception as ex: log(f"  (catalog read {k} skipped: {str(ex)[:80]})")
+    finally: e.dispose()
+    return sets
+
+def pg_incremental(src_cfg, tgt_cfg, target_db, schemas, log, cancel=None, proc_holder=None):
+    """INCREMENTAL, non-destructive object migration.
+    1) dump the source structure (schema-only) and read its table-of-contents,
+    2) ask the TARGET what already exists,
+    3) restore ONLY the objects that are MISSING on the target (pg_restore -L list) - existing
+       objects are commented out of the list, so they are NEVER re-created or altered.
+    Returns True if there were no real errors."""
+    import subprocess, tempfile
+    pgdump=_pgtool('pg_dump'); pgrestore=_pgtool('pg_restore')
+    if not create_database(tgt_cfg, target_db, log): return False
+    dumpfile=os.path.join(tempfile.gettempdir(), f"_incr_{src_cfg.get('db','db')}.dump")
+    listfile=os.path.join(tempfile.gettempdir(), f"_incr_{src_cfg.get('db','db')}.list")
+    senv=os.environ.copy(); senv['PGPASSWORD']=src_cfg.get('pwd',''); senv['PGCONNECT_TIMEOUT']='20'
+    tenv=os.environ.copy(); tenv['PGPASSWORD']=tgt_cfg.get('pwd',''); tenv['PGCONNECT_TIMEOUT']='20'
+    dcmd=[pgdump,'-h',_norm_host(src_cfg['host']),'-p',str(src_cfg['port']),'-U',src_cfg['user'],'-d',src_cfg['db'],
+          '-Fc','--schema-only','--no-owner','--no-privileges','-f',dumpfile]
+    for s in (schemas or []): dcmd += ['-n', s]
+    scope=("schema(s) "+", ".join(schemas)) if schemas else "whole database"
+    log(f"pg_dump structure of '{src_cfg['db']}' [{scope}] (schema only) ...")
+    try:
+        p=subprocess.run(dcmd, env=senv, capture_output=True, text=True)
+    except Exception as ex: log(f"pg_dump could not run: {ex}"); return False
+    if p.returncode!=0:
+        err=(p.stderr or '').strip(); log("pg_dump ERROR: "+err[:600]); low=err.lower()
+        if 'out of shared memory' in low or 'max_locks_per_transaction' in low:
+            log("HINT: source has too many partitions to lock at once -> raise max_locks_per_transaction on the SOURCE and restart, or pick a single schema.")
+        return False
+    if cancel and cancel():
+        for f in (dumpfile,):
+            try: os.remove(f)
+            except Exception: pass
+        return False
+    # 2) read the dump's table-of-contents
+    try:
+        toc=subprocess.run([pgrestore,'-l',dumpfile], capture_output=True, text=True).stdout.splitlines()
+    except Exception as ex: log(f"could not read dump contents: {ex}"); return False
+    # 3) what already exists on the target
+    log("comparing with the target (finding what is already there) ...")
+    exist=_target_existing_objects(tgt_cfg, schemas, log)
+    relS,idxS,conS,trgS,fnS,typS=exist['rel'],exist['idx'],exist['con'],exist['trg'],exist['fn'],exist['typ']
+    def _present(desc, rem):
+        """rem = the part of the TOC line AFTER the DESC (schema tag... owner). True if it already exists."""
+        toks=rem.split()
+        if not toks: return False
+        sch=toks[0]
+        one=toks[1] if len(toks)>1 else None      # first identifier after schema (table / index / type / seq)
+        two=toks[2] if len(toks)>2 else None       # second identifier (constraint / trigger name)
+        if desc in ('TABLE','VIEW','MATERIALIZED VIEW','SEQUENCE','FOREIGN TABLE'): return one is not None and (sch,one) in relS
+        if desc in ('TYPE','DOMAIN'):                                              return one is not None and (sch,one) in typS
+        if desc=='INDEX' or desc=='INDEX ATTACH':                                  return one is not None and (sch,one) in idxS
+        if desc in ('CONSTRAINT','FK CONSTRAINT','CHECK CONSTRAINT'):              return two is not None and (sch,two) in conS
+        if desc=='TRIGGER':                                                         return two is not None and (sch,two) in trgS
+        if desc in ('FUNCTION','PROCEDURE','AGGREGATE'):
+            nm=rem[len(sch):].strip().split('(',1)[0].strip()                      # function name up to '('
+            return bool(nm) and (sch,nm) in fnS
+        if desc in ('DEFAULT','SEQUENCE OWNED BY'):                                 return one is not None and (sch,one) in relS
+        return False   # SCHEMA / EXTENSION / COMMENT / ACL / unknown -> keep (attempt; collisions are benign)
+    DESCS=['MATERIALIZED VIEW','FK CONSTRAINT','CHECK CONSTRAINT','INDEX ATTACH','SEQUENCE OWNED BY',
+           'SEQUENCE SET','TABLE DATA','FOREIGN TABLE','DEFAULT ACL','PUBLICATION TABLE','USER MAPPING',
+           'CONSTRAINT','TRIGGER','SEQUENCE','FUNCTION','PROCEDURE','AGGREGATE','OPERATOR','INDEX',
+           'TABLE','VIEW','TYPE','DOMAIN','SCHEMA','EXTENSION','COMMENT','ACL','DEFAULT','CAST','POLICY']
+    kept=0; skipped=0; out_lines=[]
+    line_re=re.compile(r'^(\d+;\s+\d+\s+\d+\s+)(.+)$')
+    for ln in toc:
+        m=line_re.match(ln)
+        if not m:                                  # comment / header line -> pass through unchanged
+            out_lines.append(ln); continue
+        body=m.group(2)
+        desc=next((d for d in DESCS if body.startswith(d+' ') or body==d), None)
+        if desc is None: out_lines.append(ln); kept+=1; continue
+        rem=body[len(desc):].strip()
+        if _present(desc, rem):
+            out_lines.append(';'+ln); skipped+=1        # already on target -> comment out (do NOT touch it)
+        else:
+            out_lines.append(ln); kept+=1
+    if kept==0:
+        log(f"Nothing to do - every object already exists on the target ({skipped} present). No changes made.")
+        for f in (dumpfile,):
+            try: os.remove(f)
+            except Exception: pass
+        return True
+    try:
+        with open(listfile,'w',encoding='utf-8') as fh: fh.write("\n".join(out_lines)+"\n")
+    except Exception as ex: log(f"could not write restore list: {ex}"); return False
+    log(f"MISSING objects to create: {kept}   |   already on target (left untouched): {skipped}")
+    # 4) restore ONLY the missing objects
+    rcmd=[pgrestore,'-h',_norm_host(tgt_cfg['host']),'-p',str(tgt_cfg['port']),'-U',tgt_cfg['user'],'-d',target_db,
+          '--no-owner','--no-privileges','-L',listfile,'-v',dumpfile]
+    errs=0; already=0; fkskip=0; rc=1; err_msgs=[]; fk_parents=set(); cur_err=None; cur_ctx=[]
+    def _classify():
+        nonlocal errs, already, fkskip, cur_err, cur_ctx
+        if cur_err is None: return
+        low=cur_err.lower(); ctx=" ".join(cur_ctx).lower()
+        is_fk=('foreign key' in ctx) or ('add constraint' in ctx and 'references' in ctx)
+        if ('already exists' in low) or ('multiple primary keys' in low) or ('already has a primary key' in low) or ('is already a partition' in low) or ('already attached' in low):
+            already+=1
+        elif ('does not exist' in low) and is_fk:
+            fkskip+=1; mm=re.search(r'"([^"]+)" does not exist', cur_err); fk_parents.add(mm.group(1) if mm else 'a table')
+        else:
+            errs+=1; err_msgs.append(cur_err); log("  "+cur_err[:160])
+        cur_err=None; cur_ctx=[]
+    try:
+        pr=subprocess.Popen(rcmd, env=tenv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        if proc_holder is not None: proc_holder['p']=pr
+        for line in pr.stdout:
+            line=line.rstrip()
+            if not line: continue
+            low=line.lower()
+            if low.startswith('pg_restore: error') or low.startswith('error:'):
+                _classify(); cur_err=line
+            elif line.startswith('pg_restore:'):
+                _classify()
+                if 'creating ' in low:
+                    obj=line.split('creating',1)[-1].strip().replace('"',''); log(f"creating: {obj[:110]}")
+            elif cur_err is not None:
+                cur_ctx.append(line)
+            if cancel and cancel():
+                try: pr.terminate()
+                except Exception: pass
+                log("** stopped during restore **"); break
+        _classify(); rc=pr.wait()
+    except Exception as ex:
+        log(f"pg_restore could not run: {ex}"); return False
+    finally:
+        if proc_holder is not None: proc_holder.pop('p', None)
+        for f in (dumpfile, listfile):
+            try: os.remove(f)
+            except Exception: pass
+    log(f"Created {kept-errs-fkskip} of {kept} missing object(s).   ({skipped} already existed - untouched"
+        + (f", {already} race-skipped" if already else "") + (f", {fkskip} FK to missing parent" if fkskip else "")
+        + (f", {errs} real error(s)" if errs else "") + ")")
+    if fkskip:
+        log(f"{fkskip} foreign key(s) not added - parent table(s) [{', '.join(sorted(fk_parents))}] are in another schema not migrated. Migrate that schema (or 'all schemas') too.")
+    if errs:
+        blob=" ".join(err_msgs).lower()
+        if 'function' in blob and 'does not exist' in blob:
+            log("WHY: a trigger references a FUNCTION in a schema you didn't migrate. Run incremental for 'all schemas' (or that schema too).")
+        elif 'type' in blob and 'does not exist' in blob:
+            log("WHY: a table uses a custom TYPE from another schema. Migrate that schema too.")
+    return (errs==0)
 
 # ---------------- backend ----------------
 def _norm_host(h):
@@ -160,7 +390,8 @@ def make_engine(cfg):
     if not url: raise ValueError(f"{cfg['engine']} is a file type, not a database engine")
     fam=_engine_family(cfg['engine'])
     ca={}
-    if fam=='postgres': ca={'connect_timeout':20}       # don't hang forever on a slow/down tunnel
+    # TCP keepalives keep idle connections alive and detect drops fast (e.g. after the laptop sleeps / the tunnel blips)
+    if fam=='postgres': ca={'connect_timeout':20,'keepalives':1,'keepalives_idle':30,'keepalives_interval':10,'keepalives_count':5}
     elif fam=='mysql':  ca={'connect_timeout':20}
     # NullPool = every connection is closed as soon as it's returned -> no pooled connections pile up
     # (prevents the local server hitting its connection limit and timing out new connects).
@@ -776,6 +1007,25 @@ def migrate_objects(src_cfg, tgt_cfg, names, target_schema, log, cancel=None):
         log(msg)
     finally: se.dispose(); te.dispose()
 
+def _pg_table_columns(cfg, qualified):
+    """[(name, full_type, notnull(bool), default_expr_or_None), ...] for a PostgreSQL table 'schema.table'."""
+    from sqlalchemy import text
+    sch,tbl=split_obj(qualified); sch=sch or 'public'
+    e=make_engine(cfg); out=[]
+    try:
+        with e.connect() as c:
+            q=text("SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull, "
+                   "pg_get_expr(d.adbin,d.adrelid) "
+                   "FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid "
+                   "JOIN pg_namespace n ON n.oid=c.relnamespace "
+                   "LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum "
+                   "WHERE n.nspname=:s AND c.relname=:t AND a.attnum>0 AND NOT a.attisdropped "
+                   "ORDER BY a.attnum")
+            for r in c.execute(q, {'s':sch,'t':tbl}):
+                out.append((r[0], r[1], bool(r[2]), r[3]))
+    finally: e.dispose()
+    return out
+
 def create_database(tgt_cfg, dbname, log):
     """CREATE a database named dbname on the target server (via its maintenance DB). Returns True if present/created."""
     fam=_engine_family(tgt_cfg['engine'])
@@ -804,8 +1054,126 @@ def create_database(tgt_cfg, dbname, log):
         log(f"create database '{dbname}': {ex}"); return False
     finally: e.dispose()
 
+def _pg_count(cfg, table):
+    from sqlalchemy import text
+    e=make_engine(cfg)
+    try:
+        with e.connect() as c: return c.execute(text(f"SELECT count(*) FROM {table}")).scalar()
+    except Exception: return None
+    finally: e.dispose()
+
+def _data_units(cfg):
+    """Tables to copy as data units: base tables + partitioned PARENTS (partition children get their
+    rows through the parent COPY, so we skip them; views excluded)."""
+    from sqlalchemy import text
+    e=make_engine(cfg); out=[]
+    try:
+        with e.connect() as c:
+            for r in c.execute(text("SELECT n.nspname||'.'||c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p') AND NOT c.relispartition AND n.nspname NOT IN ('pg_catalog','information_schema','pg_toast') AND n.nspname NOT LIKE 'pg_temp%' AND n.nspname NOT LIKE 'pg_toast%' ORDER BY 1")):
+                out.append(r[0])
+    finally: e.dispose()
+    return out
+
+def _copy_one_table_fkoff(src_cfg, tgt_cfg, table, log):
+    """COPY one table src->tgt in a SINGLE transaction with FK/triggers disabled. If the machine dies
+    mid-COPY the transaction is never committed -> the target table stays EMPTY (so resume is safe)."""
+    import psycopg2
+    sconn=psycopg2.connect(host=_norm_host(src_cfg['host']),port=int(src_cfg['port']),user=src_cfg['user'],
+                           password=src_cfg.get('pwd',''),dbname=src_cfg['db'],connect_timeout=30)
+    tconn=psycopg2.connect(host=_norm_host(tgt_cfg['host']),port=int(tgt_cfg['port']),user=tgt_cfg['user'],
+                           password=tgt_cfg.get('pwd',''),dbname=tgt_cfg['db'],connect_timeout=30)
+    try:
+        tcur=tconn.cursor()
+        try: tcur.execute("SET session_replication_role = replica")   # disable FK/triggers during bulk load
+        except Exception: pass
+        rfd,wfd=os.pipe(); rf=os.fdopen(rfd,'rb',buffering=1<<20); wf=os.fdopen(wfd,'wb',buffering=1<<20); err={}
+        def _rd():
+            # 'COPY (SELECT * FROM t)' works for PARTITIONED parents too ('COPY t TO STDOUT' does NOT)
+            try: sconn.cursor().copy_expert(f'COPY (SELECT * FROM {table}) TO STDOUT', wf)
+            except Exception as e: err['e']=e
+            finally:
+                try: wf.close()
+                except Exception: pass
+        th=threading.Thread(target=_rd, daemon=True); th.start()
+        tcur.copy_expert(f'COPY {table} FROM STDIN', rf); th.join()
+        try: rf.close()
+        except Exception: pass
+        if err.get('e'): raise err['e']
+        tconn.commit()
+    finally:
+        try: sconn.close()
+        except Exception: pass
+        try: tconn.close()
+        except Exception: pass
+
+def _all_obj_count(cfg):
+    """Count ALL migratable objects (tables + partitioned parents + views + sequences + functions/procedures),
+    so 'missing objects' after a resume includes non-table objects too. Returns -1 on error."""
+    from sqlalchemy import text
+    e=make_engine(cfg)
+    try:
+        with e.connect() as c:
+            rel=c.execute(text("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p','v','S') AND NOT c.relispartition AND n.nspname NOT IN ('pg_catalog','information_schema','pg_toast') AND n.nspname NOT LIKE 'pg_temp%' AND n.nspname NOT LIKE 'pg_toast%'")).scalar() or 0
+            fn=c.execute(text("SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_temp%'")).scalar() or 0
+            return int(rel)+int(fn)
+    except Exception: return -1
+    finally: e.dispose()
+
+def migrate_database_resume(src_cfg, tgt_cfg, target_db, with_data, log, cancel=None, progress=None, proc_holder=None):
+    """Resume-safe PostgreSQL->PostgreSQL migration. Creates any missing objects (tables, views, sequences,
+    functions...), then COPIES only the tables that are still EMPTY on the target (already-loaded tables are
+    skipped), so an interrupted migration can continue from where it stopped instead of starting over."""
+    if _engine_family(src_cfg['engine'])!='postgres' or _engine_family(tgt_cfg['engine'])!='postgres':
+        log("Resume supports PostgreSQL -> PostgreSQL migrations."); return False
+    nsrc=dict(src_cfg); ntgt=dict(tgt_cfg); ntgt['db']=target_db
+    if not create_database(tgt_cfg, target_db, log): return False
+    try: src_units=_data_units(nsrc)
+    except Exception as ex: log(f"cannot read source tables: {ex}"); return False
+    # 1) SCHEMA: (re)create any MISSING object - counts ALL object types (views/sequences/functions), not just
+    #    tables - so 'Start Migration' after a resume finishes off any non-table objects that were missing.
+    src_objs=_all_obj_count(nsrc); tgt_objs=_all_obj_count(ntgt)
+    need_schema = (src_objs<0 or tgt_objs<0 or tgt_objs < src_objs
+                   or len(set(_data_units(ntgt))) < len(src_units))
+    if need_schema:
+        log(f"Target has {tgt_objs}/{src_objs} object(s) (tables+views+sequences+functions) - restoring MISSING objects (already-existing are skipped) ...")
+        pg_dump_restore(nsrc, ntgt, target_db, log, cancel=cancel, with_data=False, proc_holder=proc_holder)
+        log("Object (schema) pass complete.")
+    else:
+        log(f"All {tgt_objs} objects already present on target - skipping object creation.")
+    if not with_data:
+        log("=== objects-only migration finished ==="); return True
+    # 2) DATA: copy only the tables that are still empty on the target
+    total=len(src_units); copied=0; skipped=0; empty=0; failed=0
+    log(f"Resuming DATA copy - {total} table(s) to check ...")
+    for i,t in enumerate(src_units, 1):
+        if cancel and cancel(): log("=== resume CANCELLED ==="); return False
+        if progress: progress(i, total, t)
+        try:
+            if (_pg_count(ntgt, t) or 0) > 0:
+                skipped+=1; continue                       # already loaded (committed earlier) -> skip
+            src_n=_pg_count(nsrc, t) or 0
+            if src_n==0: empty+=1; continue                # nothing to copy
+            log(f"  copying {t} ({src_n} rows) ...")
+            _copy_one_table_fkoff(nsrc, ntgt, t, log); copied+=1
+        except Exception as ex:
+            failed+=1
+            log(f"  ERROR on {t}: {str(ex).splitlines()[0]}")
+    if failed:
+        log(f"=== RESUME INCOMPLETE: {failed} table(s) FAILED to copy "
+            f"({copied} copied now, {skipped} already had data, {empty} empty in source). "
+            f"Click 'Start Migration' to retry the failed table(s). ===")
+        return False        # keep the resume record so the user can retry
+    if copied==0:
+        log(f"=== NOTHING LEFT TO MIGRATE - the migration is already COMPLETE. ===")
+        log(f"    All {len(src_units)} table(s) accounted for: {skipped} already have data on target, "
+            f"{empty} are empty in the SOURCE (so there is no data to copy). All objects are present.")
+    else:
+        log(f"=== MIGRATED the missing data: {copied} table(s) copied now. "
+            f"({skipped} already had data, {empty} empty in source.) Migration is now complete. ===")
+    return True
+
 def migrate_database(src_cfg, tgt_cfg, with_data, log, cancel=None, target_db=None,
-                     schemas=None, objects=None, dst_schema=None):
+                     schemas=None, objects=None, dst_schema=None, proc_holder=None):
     """Create the destination database on the target (if missing), then migrate objects (and optionally data).
     The SOURCE may be a database OR a file (CSV / Excel / Dump).
     schemas: limit to these source schemas (None = all). objects: exact ['schema.name', ...] to migrate
@@ -831,7 +1199,7 @@ def migrate_database(src_cfg, tgt_cfg, with_data, log, cancel=None, target_db=No
     if (not src_is_file) and _engine_family(src_cfg['engine'])=='postgres' and _engine_family(tgt_cfg['engine'])=='postgres' and not scoped:
         scope_txt=(f"schema '{schemas[0]}'" if schemas else "FULL DATABASE")
         log(f"=== {scope_txt} COPY (pg_dump/pg_restore): '{src_cfg['db']}' -> '{tdb}'  (data={'yes' if with_data else 'no'}) ===")
-        ok=pg_dump_restore(src_cfg, tgt_cfg, tdb, log, cancel=cancel, with_data=with_data, schemas=schemas)
+        ok=pg_dump_restore(src_cfg, tgt_cfg, tdb, log, cancel=cancel, with_data=with_data, schemas=schemas, proc_holder=proc_holder)
         log("=== DATABASE migration finished ===" if ok else "=== DATABASE migration had errors (see log) ===")
         return ok
     srclabel=(os.path.basename(src_cfg.get('file','')) or 'file') if src_is_file else src_cfg.get('db')
@@ -950,7 +1318,8 @@ def _pg_copy_table(src_cfg, tgt_cfg, name, mode, log):
         rf=os.fdopen(rfd,'rb',buffering=1<<20); wf=os.fdopen(wfd,'wb',buffering=1<<20)
         err={}
         def _reader():
-            try: sconn.cursor().copy_expert(f'COPY {qn} TO STDOUT', wf)
+            # subquery form so PARTITIONED parent tables can be read ('COPY t TO STDOUT' fails on them)
+            try: sconn.cursor().copy_expert(f'COPY (SELECT * FROM {qn}) TO STDOUT', wf)
             except Exception as e: err['e']=e
             finally:
                 try: wf.close()
@@ -1130,7 +1499,8 @@ def _stg_names(tname):
 def _pg_copy_into_staging(src_cfg, tgt_cfg, src_name, stg_sql, collist, log):
     """Fast PostgreSQL->PostgreSQL COPY of the given columns from a source table into the staging table."""
     import psycopg2
-    cols='('+', '.join(f'"{c}"' for c in collist)+')'
+    sel=', '.join(f'"{c}"' for c in collist)
+    cols='('+sel+')'
     sconn=psycopg2.connect(host=_norm_host(src_cfg['host']),port=int(src_cfg['port']),user=src_cfg['user'],
                            password=src_cfg.get('pwd',''),dbname=src_cfg['db'],connect_timeout=20)
     tconn=psycopg2.connect(host=_norm_host(tgt_cfg['host']),port=int(tgt_cfg['port']),user=tgt_cfg['user'],
@@ -1139,7 +1509,8 @@ def _pg_copy_into_staging(src_cfg, tgt_cfg, src_name, stg_sql, collist, log):
         rfd,wfd=os.pipe(); rf=os.fdopen(rfd,'rb',buffering=1<<20); wf=os.fdopen(wfd,'wb',buffering=1<<20)
         err={}
         def _reader():
-            try: sconn.cursor().copy_expert(f'COPY {_full(src_name)} {cols} TO STDOUT', wf)
+            # subquery form -> works for PARTITIONED parent tables too
+            try: sconn.cursor().copy_expert(f'COPY (SELECT {sel} FROM {_full(src_name)}) TO STDOUT', wf)
             except Exception as e: err['e']=e
             finally:
                 try: wf.close()
@@ -1371,7 +1742,7 @@ class MigrateDataDialog:
         self.app=app; self.src_cfg=src_cfg; self.tgt_cfg=tgt_cfg; self.sname=sname; self.tname=tname
         self.stg=None; self.pk=[]; self.mapping=None; self.busy=False
         self.win=win=tk.Toplevel(parent); win.title(f"Migrate Data:  {sname}  ->  {tname}")
-        win.geometry("720x560"); win.configure(bg=self.NAVY)
+        win.geometry("860x580"); win.configure(bg=self.NAVY)
         win.transient(parent); win.lift(); win.focus_force()
         win.attributes('-topmost',True); win.after(500, lambda: win.attributes('-topmost',False))
         ttk.Label(win,text=f"{sname}   ->   {tname}",font=('Segoe UI',11,'bold'),foreground=self.LBLUE).pack(pady=(12,2))
@@ -1394,6 +1765,7 @@ class MigrateDataDialog:
         bf=tk.Frame(win,bg=self.NAVY); bf.pack(pady=8)
         bstyle=dict(bg=self.LBLUE,fg=self.NAVY,activebackground='#7CC0F5',activeforeground=self.NAVY,
                     font=('Segoe UI',9,'bold'),relief='raised',bd=2,padx=10,pady=4)
+        self.btn_map=tk.Button(bf,text="Map Columns",command=self._map_columns,**dict(bstyle,bg='#FFD27C')); self.btn_map.pack(side='left',padx=6)
         self.btn_go=tk.Button(bf,text="Migrate Data (insert missing rows)",command=self._migrate,**bstyle); self.btn_go.pack(side='left',padx=6)
         self.btn_all=tk.Button(bf,text="Replace ALL (overwrite)",command=self._replace,**bstyle); self.btn_all.pack(side='left',padx=6)
         self.btn_ref=tk.Button(bf,text="Refresh",command=self._refresh,**bstyle); self.btn_ref.pack(side='left',padx=6)
@@ -1418,7 +1790,7 @@ class MigrateDataDialog:
                     self.pklbl.config(text=a)
                 elif kind=='busy':
                     self.busy=a; st='disabled' if a else 'normal'
-                    for btn in (self.btn_go,self.btn_all,self.btn_ref):
+                    for btn in (self.btn_go,self.btn_all,self.btn_ref,self.btn_map):
                         try: btn.config(state=st)
                         except Exception: pass
         except queue.Empty: pass
@@ -1430,6 +1802,29 @@ class MigrateDataDialog:
     def _setpk(self,text):   self._q.put(('pk', text))
     def _set_busy(self,b):   self._q.put(('busy', b))
     # ---------- actions ----------
+    def _map_columns(self):
+        if self.busy: return
+        self._set_busy(True)
+        def job():
+            try: scols=self.app._source_columns(self.src_cfg, self.sname)
+            except Exception as ex: scols=[]; self._log(f"read source columns: {ex}")
+            try: tcols=get_target_columns(self.tgt_cfg, self.tname)
+            except Exception as ex: tcols=[]; self._log(f"read target columns: {ex}")
+            self._set_busy(False)
+            def ui():
+                if not scols or not tcols:
+                    self._log("Could not read columns for mapping (need a real table on both sides)."); return
+                dlg=ColumnMapDialog(self.win, f"{self.sname}  ->  {self.tname}", scols, tcols)
+                if dlg.result is None:
+                    self._log("Column mapping cancelled - keeping the previous mapping."); return
+                self.mapping=dlg.result
+                nmap=sum(1 for v in self.mapping.values() if v)
+                pairs=[f"{s}->{t}" for s,t in self.mapping.items() if t and s!=t]
+                self._log(f"Column mapping set: {nmap} column(s) mapped"+(f" (renamed: {', '.join(pairs[:6])}{' ...' if len(pairs)>6 else ''})" if pairs else " (same names)")+".")
+                self._log("Re-staging the source with this mapping ...")
+                self._refresh()   # re-stage + recompute the counts using the new mapping
+            self.win.after(0, ui)
+        self.app._run(job)
     def _refresh(self):
         if self.busy and self.stg is None: pass
         self._set_busy(True)
@@ -1497,6 +1892,110 @@ class MigrateDataDialog:
             if self.stg: pg_drop_table(self.tgt_cfg, self.stg); self.stg=None
         try: self.app._run(job)
         except Exception: pass
+        try: self.win.destroy()
+        except Exception: pass
+
+class MissingColumnDialog:
+    """Compare ONE source table to a destination table by column, and ADD any columns that are
+    missing on the destination (auto ALTER TABLE ... ADD COLUMN). PostgreSQL target."""
+    NAVY='#102A4A'; LBLUE='#60AAE6'; LOGBG='#0A1F38'
+    def __init__(self, parent, app, src_cfg, tgt_cfg, default_src='', default_tgt=''):
+        self.app=app; self.src_cfg=src_cfg; self.tgt_cfg=tgt_cfg; self.missing=[]; self.busy=False
+        self.win=win=tk.Toplevel(parent); win.title("Missing Object / Column Add")
+        win.geometry("780x580"); win.configure(bg=self.NAVY)
+        win.transient(parent); win.lift(); win.focus_force()
+        win.attributes('-topmost',True); win.after(500, lambda: win.attributes('-topmost',False))
+        ttk.Label(win,text="Compare a table's columns  (SOURCE  ->  DESTINATION)  and add any that are missing",
+                  font=('Segoe UI',11,'bold'),foreground=self.LBLUE).pack(pady=(12,2))
+        frm=tk.Frame(win,bg=self.NAVY); frm.pack(fill='x',padx=16,pady=6)
+        tk.Label(frm,text="Source object (schema.table):",bg=self.NAVY,fg='#9FD2FF',width=26,anchor='w').grid(row=0,column=0,pady=4,sticky='w')
+        self.svar=tk.StringVar(value=default_src)
+        tk.Entry(frm,textvariable=self.svar,width=46,bg='#FFFFFF',fg=self.NAVY,font=('Consolas',10)).grid(row=0,column=1,pady=4,sticky='w')
+        tk.Label(frm,text="Destination object (schema.table):",bg=self.NAVY,fg='#9FD2FF',width=26,anchor='w').grid(row=1,column=0,pady=4,sticky='w')
+        self.tvar=tk.StringVar(value=default_tgt)
+        tk.Entry(frm,textvariable=self.tvar,width=46,bg='#FFFFFF',fg=self.NAVY,font=('Consolas',10)).grid(row=1,column=1,pady=4,sticky='w')
+        ttk.Label(win,text="Result:",foreground=self.LBLUE).pack(anchor='w',padx=16,pady=(6,0))
+        self.txt=tk.Text(win,bg=self.LOGBG,fg='#DCE8F5',wrap='word',font=('Consolas',9),height=16)
+        self.txt.pack(fill='both',expand=True,padx=16,pady=(0,8))
+        bf=tk.Frame(win,bg=self.NAVY); bf.pack(pady=8)
+        bstyle=dict(bg=self.LBLUE,fg=self.NAVY,activebackground='#7CC0F5',activeforeground=self.NAVY,
+                    font=('Segoe UI',9,'bold'),relief='raised',bd=2,padx=10,pady=4)
+        self.btn_cmp=tk.Button(bf,text="Compare",command=self._compare,**bstyle); self.btn_cmp.pack(side='left',padx=6)
+        self.btn_add=tk.Button(bf,text="Missing Column Add",command=self._add_missing,state='disabled',**dict(bstyle,bg='#7CFFB0')); self.btn_add.pack(side='left',padx=6)
+        tk.Button(bf,text="Close",command=self._close,**bstyle).pack(side='left',padx=6)
+        win.protocol("WM_DELETE_WINDOW", self._close)
+        self._q=queue.Queue(); self._alive=True
+        self.win.after(120,self._drain)
+        if default_src and default_tgt: self.win.after(300, self._compare)
+    def _drain(self):
+        if not self._alive: return
+        try:
+            while True:
+                kind,a=self._q.get_nowait()
+                if kind=='log': self.txt.insert('end',a+"\n"); self.txt.see('end')
+                elif kind=='clear': self.txt.delete('1.0','end')
+                elif kind=='addbtn': self.btn_add.config(state=a)
+                elif kind=='busy':
+                    self.busy=a; st='disabled' if a else 'normal'
+                    for b in (self.btn_cmp,):
+                        try: b.config(state=st)
+                        except Exception: pass
+        except queue.Empty: pass
+        except Exception: pass
+        try: self.win.after(120,self._drain)
+        except Exception: pass
+    def _log(self,m): self._q.put(('log',m))
+    def _compare(self):
+        if self.busy: return
+        s=self.svar.get().strip(); t=self.tvar.get().strip()
+        if not s or not t:
+            self._log("Enter both a SOURCE and a DESTINATION object (schema.table)."); return
+        if _engine_family(self.tgt_cfg['engine'])!='postgres':
+            self._log("Missing-column add needs a PostgreSQL destination."); return
+        self._q.put(('busy',True)); self._q.put(('addbtn','disabled')); self._q.put(('clear',None))
+        def job():
+            self._log(f"Comparing columns:  {s}  ->  {t}")
+            try: scols=_pg_table_columns(self.src_cfg, s)
+            except Exception as ex: self._log(f"read source columns error: {ex}"); self._q.put(('busy',False)); return
+            try: tcols=_pg_table_columns(self.tgt_cfg, t)
+            except Exception as ex: self._log(f"read destination columns error: {ex}"); self._q.put(('busy',False)); return
+            if not scols: self._log(f"SOURCE '{s}' has no columns (does it exist?)."); self._q.put(('busy',False)); return
+            if not tcols: self._log(f"DESTINATION '{t}' has no columns (does it exist?)."); self._q.put(('busy',False)); return
+            tnames={c[0].lower() for c in tcols}
+            self.missing=[c for c in scols if c[0].lower() not in tnames]
+            self._log(f"SOURCE columns: {len(scols)}    DESTINATION columns: {len(tcols)}")
+            if not self.missing:
+                self._log("\n✔  No missing columns - the destination already has every source column."); self._q.put(('busy',False)); return
+            self._log(f"\n{len(self.missing)} column(s) MISSING on the destination (will be added):")
+            for name,typ,notnull,default in self.missing:
+                self._log(f"   - {name}   {typ}" + (f"  DEFAULT {default}" if default else "") + ("   [source NOT NULL]" if notnull else ""))
+            self._log("\nClick 'Missing Column Add' to ALTER the destination and add them.")
+            self._q.put(('addbtn','normal')); self._q.put(('busy',False))
+        self.app._run(job)
+    def _add_missing(self):
+        if self.busy or not self.missing: return
+        t=self.tvar.get().strip()
+        self._q.put(('busy',True)); self._q.put(('addbtn','disabled'))
+        def job():
+            from sqlalchemy import text
+            self._log(f"\n=== Adding {len(self.missing)} column(s) to {t} ===")
+            added=0; e=make_engine(self.tgt_cfg)
+            try:
+                for name,typ,notnull,default in self.missing:
+                    ddl=f'ALTER TABLE {t} ADD COLUMN IF NOT EXISTS "{name}" {typ}'
+                    if default: ddl+=f' DEFAULT {default}'   # keep default; skip NOT NULL (would fail on populated table)
+                    try:
+                        with e.begin() as c: c.execute(text(ddl))
+                        self._log(f"  OK: added \"{name}\" {typ}"+("  (source was NOT NULL - added as NULLABLE to be safe)" if notnull else "")); added+=1
+                    except Exception as ex:
+                        self._log(f"  FAILED: \"{name}\": {str(ex).splitlines()[0]}")
+            finally: e.dispose()
+            self._log(f"=== Done: {added} column(s) added. Re-comparing ... ===")
+            self._q.put(('busy',False))
+            self.win.after(0, self._compare)   # refresh -> should now show no missing
+        self.app._run(job)
+    def _close(self):
+        self._alive=False
         try: self.win.destroy()
         except Exception: pass
 
@@ -1643,9 +2142,9 @@ class DataTypeEditDialog:
 class MigrateObjectDialog:
     """Pick a SOURCE schema -> its objects load in a dropdown ('(Select All Objects)' on top).
     Pick one object -> shows EXISTS/NOT. 'Check' summarises the whole selection. 'Migrate Object' runs it."""
-    def __init__(self, parent, schemas, obj_loader, check_cb, dtype_cb=None, tgt_schemas=None):
+    def __init__(self, parent, schemas, obj_loader, check_cb, dtype_cb=None, tgt_schemas=None, preselect=None):
         self.schema=None; self.dest_schema=None; self.scope=[]; self.all_objects=[]; self.migrate=False; self.all_selected=False
-        self._obj_loader=obj_loader; self._check_cb=check_cb; self._dtype_cb=dtype_cb
+        self._obj_loader=obj_loader; self._check_cb=check_cb; self._dtype_cb=dtype_cb; self._preselect=preselect
         win=tk.Toplevel(parent); win.title("Migrate Object"); win.geometry("720x500"); win.configure(bg='#102A4A')
         win.transient(parent); win.grab_set(); win.lift(); win.focus_force()
         win.attributes('-topmost',True); win.after(400, lambda: win.attributes('-topmost',False))
@@ -1681,8 +2180,14 @@ class MigrateObjectDialog:
     def _set_objects(self, objs):
         self.all_objects=list(objs)
         self.ocombo['values']=['(Select All Objects)']+self.all_objects
-        self.ocombo.current(0)
-        self.lbl.config(text=f"{len(self.all_objects)} object(s) in schema '{self.svar.get()}'.\nKeep '(Select All Objects)' to migrate all, or pick one object to migrate just that one.", fg='#9FD2FF')
+        # if a specific object was pre-selected (user picked ONE in the source list) -> select JUST that one
+        if self._preselect and self._preselect in self.all_objects:
+            self.ovar.set(self._preselect); self._preselect=None
+            self.lbl.config(text=f"Only this ONE object will migrate:\n  {self.ovar.get()}\n\n(change 'Object' to '(Select All Objects)' if you want the whole schema).", fg='#7CFFB0')
+            self._on_pick()
+        else:
+            self.ocombo.current(0)
+            self.lbl.config(text=f"{len(self.all_objects)} object(s) in schema '{self.svar.get()}'.\nKeep '(Select All Objects)' to migrate all, or pick one object to migrate just that one.", fg='#9FD2FF')
     def _on_pick(self):
         c=self.ovar.get()
         if c and c!='(Select All Objects)':
@@ -1747,32 +2252,114 @@ class OracleImpdpDialog:
     def _cancel(self,win): self.result=None; win.destroy()
 
 class ProgressWindow:
-    """A popup that streams progress lines and shows a big status message on top when done."""
-    def __init__(self, parent, title, on_cancel=None):
-        self.win=tk.Toplevel(parent); self.win.title(title); self.win.geometry("640x440"); self.win.configure(bg='#102A4A')
+    """A popup that streams progress lines and shows a big status message on top when done.
+    Collects any ERROR lines so the user can review them ('Check Errors') and auto-fix common
+    ones ('Resolve Errors' -> on_resolve callback)."""
+    def __init__(self, parent, title, on_cancel=None, on_resolve=None, on_stop=None, on_start=None):
+        self.win=tk.Toplevel(parent); self.win.title(title); self.win.geometry("760x480"); self.win.configure(bg='#102A4A')
         self.win.transient(parent); self.win.lift(); self.win.focus_force()
         self.win.attributes('-topmost', True); self.win.after(500, lambda: self.win.attributes('-topmost', False))
+        self.errors=[]; self.on_resolve=on_resolve
         self.timelbl=ttk.Label(self.win, text="", font=('Segoe UI',11), foreground='#FFD27C')
         self.timelbl.pack(pady=(10,0))
         self.status=ttk.Label(self.win, text="Working ...", font=('Segoe UI',12,'bold'), foreground='#60AAE6')
-        self.status.pack(pady=(2,8))
+        self.status.pack(pady=(2,2))
+        self.errlbl=tk.Label(self.win, text="Errors: 0", bg='#102A4A', fg='#7CFFB0', font=('Segoe UI',9,'bold'))
+        self.errlbl.pack(pady=(0,6))
         self.txt=tk.Text(self.win, bg='#0A1F38', fg='#DCE8F5', wrap='word', font=('Consolas',9))
         self.txt.pack(fill='both', expand=True, padx=8, pady=(0,8))
         bf=tk.Frame(self.win, bg='#102A4A'); bf.pack(pady=8)
         bstyle=dict(bg='#60AAE6', fg='#102A4A', activebackground='#7CC0F5', activeforeground='#102A4A',
-                    font=('Segoe UI',9,'bold'), relief='raised', bd=2, padx=12, pady=4)
+                    font=('Segoe UI',9,'bold'), relief='raised', bd=2, padx=10, pady=4)
+        if on_start:
+            tk.Button(bf, text="▶ Start Migration", command=on_start,
+                      **dict(bstyle, bg='#7CFFB0', activebackground='#9BFFC4')).pack(side='left', padx=6)
+        if on_stop:
+            tk.Button(bf, text="■ Stop Now", command=on_stop,
+                      **dict(bstyle, bg='#FF6B6B', activebackground='#FF8A8A')).pack(side='left', padx=6)
         if on_cancel:
-            tk.Button(bf, text="Cancel migration", command=on_cancel, **bstyle).pack(side='left', padx=8)
-        tk.Button(bf, text="Close", command=self.win.destroy, **bstyle).pack(side='left', padx=8)
+            tk.Button(bf, text="Cancel migration", command=on_cancel, **bstyle).pack(side='left', padx=6)
+        tk.Button(bf, text="Check Errors", command=self._show_errors,
+                  **dict(bstyle, bg='#FFD27C')).pack(side='left', padx=6)
+        if on_resolve:
+            tk.Button(bf, text="Resolve Errors", command=self._do_resolve,
+                      **dict(bstyle, bg='#7CFFB0')).pack(side='left', padx=6)
+        tk.Button(bf, text="Close", command=self.win.destroy, **bstyle).pack(side='left', padx=6)
+    def _is_err(self, m):
+        low=m.lower()
+        # ignore summaries, already-exists notes, and column names like 'error_code' (no word boundary)
+        if any(s in low for s in ('error line(s)','0 error','on_error','already exists','no error')): return False
+        return bool(re.search(r'\berror\b', low))   # matches 'error:'/'error on'/'ERROR' but NOT 'error_code'
     def set_time(self, text):
         try: self.timelbl.config(text=text)
         except Exception: pass
     def log(self, m):
-        try: self.txt.insert('end', m+"\n"); self.txt.see('end')
+        try:
+            self.txt.insert('end', m+"\n"); self.txt.see('end')
+            if self._is_err(m):
+                self.errors.append(m.strip())
+                self.errlbl.config(text=f"Errors: {len(self.errors)}", fg=('#FF8A8A' if self.errors else '#7CFFB0'))
         except Exception: pass
+    def _show_errors(self):
+        errs=self.errors
+        win=tk.Toplevel(self.win); win.title("Migration errors"); win.geometry("760x520"); win.configure(bg='#102A4A')
+        win.transient(self.win); win.lift(); win.focus_force()
+        if not errs:
+            tk.Label(win, text="✔  No errors detected in this migration.", bg='#102A4A', fg='#7CFFB0',
+                     font=('Segoe UI',12,'bold')).pack(pady=30)
+            tk.Button(win, text="Close", command=win.destroy, bg='#60AAE6', fg='#102A4A',
+                      font=('Segoe UI',9,'bold')).pack(pady=8); return
+        cats=self._categorize(errs)
+        ttk.Label(win, text=f"{len(errs)} error line(s) found", font=('Segoe UI',11,'bold'), foreground='#FF8A8A').pack(pady=(10,2))
+        ttk.Label(win, text="What they mean and how to fix them:").pack()
+        t=tk.Text(win, bg='#0A1F38', fg='#DCE8F5', wrap='word', font=('Consolas',9))
+        t.pack(fill='both', expand=True, padx=10, pady=8)
+        for cat,(expl,items) in cats.items():
+            t.insert('end', f"=== {cat}  ({len(items)}) ===\n{expl}\n")
+            for it in items[:8]: t.insert('end', f"   - {it}\n")
+            if len(items)>8: t.insert('end', f"   ... and {len(items)-8} more\n")
+            t.insert('end', "\n")
+        t.configure(state='disabled')
+        auto=sum(len(v[1]) for k,v in cats.items() if k in ('Missing extension','Missing role'))
+        msg=(f"'Resolve Errors' can auto-fix {auto} of these (create missing extensions/roles on the target)."
+             if (auto and self.on_resolve) else "Use 'Resolve Errors' or fix on the target, then re-run the migration.")
+        ttk.Label(win, text=msg, foreground='#FFD27C').pack(pady=(0,4))
+        tk.Button(win, text="Close", command=win.destroy, bg='#60AAE6', fg='#102A4A', font=('Segoe UI',9,'bold')).pack(pady=6)
+    def _categorize(self, errs):
+        import re as _re
+        cats={}
+        def add(cat, expl, item):
+            if cat not in cats: cats[cat]=(expl, [])
+            cats[cat][1].append(item)
+        for e in errs:
+            low=e.lower()
+            if 'extension' in low and ('not available' in low or 'does not exist' in low or 'could not' in low):
+                add('Missing extension','A PostgreSQL extension the source uses is not installed on the target. Fix: CREATE EXTENSION IF NOT EXISTS <name>; (must be available on the server).', e)
+            elif _re.search(r'role ".+" does not exist', low):
+                add('Missing role','A role referenced by GRANT/OWNER does not exist on the target. Fix: CREATE ROLE <name>; (or restore with --no-owner --no-privileges).', e)
+            elif 'already exists' in low:
+                add('Already exists','The object is already present on the target (a re-run, or a non-empty target). Usually safe to ignore, or drop/recreate the target DB for a clean load.', e)
+            elif 'permission denied' in low:
+                add('Permission denied','The target user lacks a privilege. Fix: connect as a superuser/owner, or grant the needed rights.', e)
+            elif 'does not exist' in low:
+                add('Missing dependency','An object depends on something not yet created (type/table/function order). Often resolves on a full re-run; check the specific object.', e)
+            else:
+                add('Other',' Review the message; may need a manual fix.', e)
+        return cats
+    def _do_resolve(self):
+        if not self.errors:
+            messagebox.showinfo("Resolve Errors","No errors to resolve - this migration reported none.", parent=self.win); return
+        if not self.on_resolve:
+            messagebox.showinfo("Resolve Errors","Auto-resolve isn't available for this run.\nUse 'Check Errors' for the fix steps.", parent=self.win); return
+        if not messagebox.askyesno("Resolve Errors",
+            "Try to auto-fix the common errors on the TARGET database now?\n"
+            "(creates any missing extensions / roles - safe, idempotent). Then re-run the migration.", parent=self.win): return
+        self.on_resolve(self.errors)
     def done(self, message, ok=True):
         try:
             self.status.config(text=message, foreground='#7CFFB0' if ok else '#FF8A8A')
+            if self.errors:
+                self.errlbl.config(text=f"Errors: {len(self.errors)}   (click 'Check Errors')", fg='#FF8A8A')
             self.win.lift(); self.win.attributes('-topmost', True); self.win.after(700, lambda: self.win.attributes('-topmost', False))
         except Exception: pass
 
@@ -1940,6 +2527,10 @@ class DeriveColumnDialog:
 class App:
     def __init__(self, root, selftest=False):
         self.root=root; self.q=queue.Queue(); self.maps={}; self.pending=None; self.derives={}
+        # Global handler: any Tkinter callback error (e.g. after the laptop sleeps/resumes) is LOGGED
+        # instead of popping the ugly 'Exception in Tkinter callback' crash dialog.
+        try: root.report_callback_exception = self._on_tk_error
+        except Exception: pass
         root.title("DataMigrator - DB / File Migration (Windows + Linux)")
         root.geometry("1180x780")
         try:
@@ -1979,8 +2570,9 @@ class App:
         self._log_style=dict(bg=LOGBG, fg='#DCE8F5', insertbackground='#DCE8F5')
 
         top=ttk.Frame(root,padding=8); top.pack(fill='x')
-        self.src=self._conn(top,"SOURCE",'PostgreSQL','5432',"O?S4<fX&l_xjr-xqak<Rc=6IdeVaeuX4"); self.src['frame'].grid(row=0,column=0,padx=6,sticky='n')
-        self.tgt=self._conn(top,"TARGET",'PostgreSQL','5433',"Iw7<)m&i>:Ys[R+:uvJNesoBSV(cjZ+#"); self.tgt['frame'].grid(row=0,column=1,padx=6,sticky='n')
+        # Generic defaults - NO hardcoded credentials. Type any system's connection into the panels.
+        self.src=self._conn(top,"SOURCE",'PostgreSQL','5432',""); self.src['frame'].grid(row=0,column=0,padx=6,sticky='n')
+        self.tgt=self._conn(top,"TARGET",'PostgreSQL','5432',""); self.tgt['frame'].grid(row=0,column=1,padx=6,sticky='n')
 
         actf=ttk.LabelFrame(top,text="Activity / Status",padding=6); actf.grid(row=0,column=2,padx=6,sticky='nsew')
         self.act=tk.Text(actf,width=40,height=15,wrap='word',state='disabled',**self._log_style); self.act.pack(fill='both',expand=True)
@@ -2007,9 +2599,23 @@ class App:
         dbmenu.add_command(label="Create Schema", command=self.on_create_schema)
         dbmenu.add_separator()
         dbmenu.add_command(label="Migrate all object with data", command=lambda:self.on_migrate_database(True))
+        dbmenu.add_command(label="Resume interrupted migration", command=self.on_resume_migration)
         dbmenu.add_separator()
         dbmenu.add_command(label="Import Oracle .dmp (impdp)", command=self.on_import_dmp)
         dbmb['menu']=dbmenu; dbmb.pack(side='left',padx=(8,0))
+        # Missing Object / Column add - compare one table's columns and ALTER-add any missing on the target
+        tk.Button(mid,text="Missing Object Add",command=self.on_missing_object,
+                  bg='#7CFFB0',fg='#102A4A',activebackground='#9BFFC4',font=('Segoe UI',9,'bold'),
+                  relief='raised',bd=2,padx=8).pack(side='left',padx=(12,0))
+        # Incremental Migration - create ALL objects missing on the target (tables, functions, sequences,
+        # types, indexes, constraints, triggers, views), skipping ones that already exist.
+        tk.Button(mid,text="Incremental Migration",command=self.on_incremental_migration,
+                  bg='#FFC24D',fg='#102A4A',activebackground='#FFD27C',font=('Segoe UI',9,'bold'),
+                  relief='raised',bd=2,padx=8).pack(side='left',padx=(8,0))
+        # Resume is still available under the Database menu; kept off the toolbar to reduce clutter.
+        self.btnResume=tk.Button(mid,text="⟳ Resume Migration",command=self.on_resume_migration,
+                                 bg='#FFD27C',fg='#102A4A',activebackground='#FFE0A0',font=('Segoe UI',9,'bold'),
+                                 relief='raised',bd=2,padx=8)   # created but NOT packed (removed from toolbar)
 
         body=ttk.Frame(root,padding=8); body.pack(fill='both',expand=True)
         left=ttk.Frame(body); left.pack(side='left',fill='y')
@@ -2043,14 +2649,261 @@ class App:
 
         self.status=ttk.Label(root,text="Ready.",anchor='w',relief='sunken'); self.status.pack(fill='x')
         self.root.after(150,self._drain)
-        if not selftest: self._log("Ready. Configure SOURCE+TARGET, Test, Load Objects. Click an object to preview its rows.")
+        if not selftest:
+            self._load_conns()   # prefill the last-used connections (host/port/db/user/engine - never the password)
+            self._log("Ready. Configure SOURCE+TARGET, Test, Load Objects. Click an object to preview its rows.")
+            self.root.after(300, self._check_resume_banner)   # show Resume if a prior migration was interrupted
+
+    # ---------- resume-after-interruption ----------
+    def _resume_file(self):
+        try: base=os.path.dirname(os.path.abspath(__file__))
+        except Exception: base=os.getcwd()
+        return os.path.join(base, '_resume_state.json')
+    def _save_resume(self, d):
+        try:
+            import json
+            with open(self._resume_file(),'w',encoding='utf-8') as f: json.dump(d,f)
+        except Exception: pass
+    def _load_resume(self):
+        try:
+            import json
+            with open(self._resume_file(),encoding='utf-8') as f: return json.load(f)
+        except Exception: return None
+    def _clear_resume(self):
+        try: os.remove(self._resume_file())
+        except Exception: pass
+    # ---------- remember last-used connections (NEVER the password) ----------
+    def _conns_file(self):
+        try: base=os.path.dirname(os.path.abspath(__file__))
+        except Exception: base=os.getcwd()
+        return os.path.join(base, '_last_conn.json')
+    def _save_conns(self):
+        try:
+            import json
+            keep=('engine','host','port','db','user','file')
+            def grab(side): return {k:(side['vars'][k].get() if k in side['vars'] else '') for k in keep}
+            with open(self._conns_file(),'w',encoding='utf-8') as f:
+                json.dump({'src':grab(self.src),'tgt':grab(self.tgt)}, f)
+        except Exception: pass
+    def _load_conns(self):
+        try:
+            import json
+            with open(self._conns_file(),encoding='utf-8-sig') as f: d=json.load(f)   # utf-8-sig tolerates a BOM
+            for side,key in ((self.src,'src'),(self.tgt,'tgt')):
+                for k,val in (d.get(key,{}) or {}).items():
+                    if k in side['vars'] and val: side['vars'][k].set(val)
+            self._log("Loaded last-used connection details (enter passwords to connect).")
+        except Exception: pass
+    def _check_resume_banner(self):
+        # Resume button is no longer on the toolbar; just note an interrupted job in the log.
+        rec=self._load_resume()
+        try:
+            if rec and rec.get('status')=='running':
+                self._log(f"An earlier migration '{rec.get('source_db')} -> {rec.get('target_db')}' did not finish. "
+                          f"Use Database menu -> 'Resume interrupted migration' to continue it.")
+        except Exception: pass
+
+    def on_missing_object(self):
+        sc=self._cfg(self.src); tc=self._cfg(self.tgt)
+        if _engine_family(tc['engine'])!='postgres':
+            self._popinfo("Missing Object Add","This needs a PostgreSQL DESTINATION (it runs ALTER TABLE ... ADD COLUMN)."); return
+        # prefill from the currently-selected source/target objects, if any
+        ps=self.lst.get(self.lst.curselection()[-1]) if self.lst.curselection() else ''
+        pt=self.tlst.get(self.tlst.curselection()[-1]) if self.tlst.curselection() else ''
+        if ps and ':' in ps: ps=_dump_objname(ps)          # de-label a dump entry
+        if not pt and ps: pt=ps                             # default: same name on target
+        MissingColumnDialog(self.root, self, sc, tc, default_src=ps, default_tgt=pt)
+
+    def _ask_incremental_schema(self, sc, default=None):
+        """Modal dialog with a SCHEMA dropdown for Incremental Migration.
+        Returns the chosen schema string, '(all schemas)', or None if cancelled."""
+        import tkinter as tk
+        from tkinter import ttk
+        # load schemas from the SOURCE (falls back gracefully if it can't connect)
+        try: names=get_db_schemas(sc)
+        except Exception: names=[]
+        values=['(all schemas)']+names
+        dlg=tk.Toplevel(self.root); dlg.title("Incremental Migration"); dlg.transient(self.root)
+        dlg.configure(bg='#1E1E1E'); dlg.resizable(False, False)
+        try:
+            ico=os.path.join(os.path.dirname(os.path.abspath(__file__)),"hmh.ico")
+            if os.path.exists(ico): dlg.iconbitmap(ico)
+        except Exception: pass
+        result={'v':None}
+        wrap=tk.Frame(dlg, bg='#1E1E1E', padx=18, pady=16); wrap.pack(fill='both', expand=True)
+        tk.Label(wrap, text="Incremental Migration - create every MISSING object on the target",
+                 bg='#1E1E1E', fg='#E6E6E6', font=('Segoe UI',10,'bold'), justify='left').pack(anchor='w')
+        tk.Label(wrap, text=(f"tables, functions/procedures, sequences, types, indexes, constraints,\n"
+                             f"triggers, views.   Existing objects are SKIPPED (dependency order handled).\n\n"
+                             f"'{sc.get('db')}'  ->  '{self._cfg(self.tgt).get('db')}'   (objects only, no data)"),
+                 bg='#1E1E1E', fg='#B8B8B8', font=('Segoe UI',9), justify='left').pack(anchor='w', pady=(6,12))
+        row=tk.Frame(wrap, bg='#1E1E1E'); row.pack(fill='x')
+        tk.Label(row, text="Schema:", bg='#1E1E1E', fg='#E6E6E6', font=('Segoe UI',9,'bold')).pack(side='left')
+        cb=ttk.Combobox(row, state='readonly', width=34, values=values); cb.pack(side='left', padx=(8,0))
+        cb.set(default if (default in values) else '(all schemas)')
+        hint=tk.Label(wrap, text="Pick one schema, or '(all schemas)' to sync the whole database.",
+                      bg='#1E1E1E', fg='#8A8A8A', font=('Segoe UI',8)).pack(anchor='w', pady=(4,14))
+        btns=tk.Frame(wrap, bg='#1E1E1E'); btns.pack(fill='x')
+        def ok():  result['v']=cb.get(); dlg.destroy()
+        def no():  result['v']=None;    dlg.destroy()
+        tk.Button(btns, text="Proceed", command=ok, bg='#2E7D32', fg='white',
+                  activebackground='#1B5E20', activeforeground='white', relief='flat',
+                  font=('Segoe UI',9,'bold'), padx=18, pady=5).pack(side='right')
+        tk.Button(btns, text="Cancel", command=no, bg='#3A3A3A', fg='#E6E6E6',
+                  activebackground='#4A4A4A', activeforeground='white', relief='flat',
+                  font=('Segoe UI',9), padx=18, pady=5).pack(side='right', padx=(0,8))
+        dlg.bind('<Return>', lambda e: ok()); dlg.bind('<Escape>', lambda e: no())
+        dlg.update_idletasks()
+        try:
+            x=self.root.winfo_rootx()+(self.root.winfo_width()-dlg.winfo_width())//2
+            y=self.root.winfo_rooty()+(self.root.winfo_height()-dlg.winfo_height())//3
+            dlg.geometry(f"+{max(0,x)}+{max(0,y)}")
+        except Exception: pass
+        dlg.grab_set(); cb.focus_set(); self.root.wait_window(dlg)
+        return result['v']
+
+    def on_incremental_migration(self):
+        """Create EVERY object that is missing on the target (tables, functions/procedures, sequences, types,
+        indexes, constraints, triggers, views) - existing objects are skipped. Objects only, no data."""
+        sc=self._cfg(self.src); tc=self._cfg(self.tgt)
+        if _engine_family(sc['engine'])!='postgres' or _engine_family(tc['engine'])!='postgres':
+            self._popinfo("Incremental Migration","Incremental migration needs a PostgreSQL SOURCE and a PostgreSQL TARGET."); return
+        cur=self.cbSrcSchema.get()
+        # ask the user which schema (dropdown) - default to the source panel's current schema
+        choice=self._ask_incremental_schema(sc, default=cur)
+        if choice is None:
+            self._log("Incremental migration cancelled."); return
+        schemas=None if choice=='(all schemas)' else [choice]
+        scope_txt=(f"schema '{choice}'" if schemas else "ALL schemas")
+        import time, threading
+        dbname=f"{sc.get('db')} -> {tc.get('db')} [{scope_txt}]"
+        cancel_event=threading.Event(); proc_holder={}
+        def on_cancel(): cancel_event.set(); self._log("** incremental cancel requested **")
+        def on_stop():
+            cancel_event.set(); p=proc_holder.get('p')
+            if p:
+                try: p.kill()
+                except Exception: pass
+        def on_resolve(errors):
+            def rjob(): pw.log(f"=== Resolve: {self._resolve_migration_errors(tc, errors, pw.log)} fix(es) applied. ===")
+            self._run(rjob)
+        starter={'f':None}
+        pw=ProgressWindow(self.root, f"Incremental Migration - {dbname}", on_cancel=on_cancel, on_resolve=on_resolve,
+                          on_stop=on_stop, on_start=lambda:(starter['f'] and starter['f']()))
+        st={'start':time.time(),'fin':True,'running':False}
+        def fmt(sec):
+            sec=int(max(0,sec)); h=sec//3600; m=(sec%3600)//60; s=sec%60
+            return (f"{h}h {m:02d}m" if h else (f"{m}m {s:02d}s" if m else f"{s}s"))
+        def plog(m): self.root.after(0, lambda x=m: pw.log(x)); self._log(m)
+        def tick():
+            if st['fin']: return
+            pw.set_time(f"Elapsed {fmt(time.time()-st['start'])}   |   comparing + creating missing objects ...")
+            self.root.after(1000, tick)
+        def job():
+            plog(f"=== INCREMENTAL MIGRATION: compare {scope_txt} then create ONLY missing objects ({sc.get('db')} -> {tc.get('db')}) ===")
+            ok=pg_incremental(sc, tc, tc['db'], schemas, plog, cancel=lambda: cancel_event.is_set(),
+                              proc_holder=proc_holder)
+            st['fin']=True; st['running']=False
+            if cancel_event.is_set():
+                self.root.after(0, lambda: pw.done("■  Incremental migration cancelled", False))
+            elif ok:
+                self.root.after(0, lambda: pw.done("✔  Incremental migration finished - only missing objects created, existing left untouched", True))
+            else:
+                self.root.after(0, lambda: pw.done("✘  Some missing objects failed (cross-schema dependency) - see log / Resolve", False))
+        def do_start():
+            if st['running']: self._log("An incremental migration is already running in this window."); return
+            st['running']=True; cancel_event.clear(); proc_holder.clear(); st.update({'start':time.time(),'fin':False})
+            def ui():
+                pw.errors.clear(); pw.errlbl.config(text="Errors: 0", fg='#7CFFB0')
+                pw.status.config(text="Working ...", foreground='#60AAE6'); pw.log("\n=== START incremental migration ===")
+                pw.set_time("Elapsed 00:00   |   connecting ...")
+            self.root.after(0, ui); self.root.after(300, tick); self._run(job)
+        starter['f']=do_start; do_start()
+
+    def on_resume_migration(self):
+        rec=self._load_resume()
+        if not rec or rec.get('status')!='running':
+            self._popinfo("Resume Migration","No interrupted migration to resume.\n(one is saved automatically while a 'Migrate all object with data' runs.)"); return
+        # rebuild source/target configs from the saved job; take passwords from the current panels
+        scur=self._cfg(self.src); tcur=self._cfg(self.tgt)
+        src=dict(rec.get('src',{})); src['pwd']=scur.get('pwd',''); src['file']=''
+        tgt=dict(rec.get('tgt',{})); tgt['pwd']=tcur.get('pwd',''); tgt['file']=''
+        source_db=rec.get('source_db'); target_db=rec.get('target_db'); with_data=rec.get('with_data',True)
+        if not src.get('pwd') or not tgt.get('pwd'):
+            self._popinfo("Resume Migration",
+                f"Resuming '{source_db} -> {target_db}'.\n\nEnter the SOURCE and TARGET passwords in the connection panels first (they are not saved), then click Resume again."); return
+        if not self._popask("Resume Migration",
+            f"Resume the interrupted migration?\n\n'{source_db}'  ->  '{target_db}'\n\n"
+            "It will keep tables already loaded and copy only the ones still missing."):
+            return
+        self._start_resume_migration(src, tgt, source_db, target_db, with_data)
+
+    def _start_resume_migration(self, src, tgt, source_db, target_db, with_data):
+        import time, threading
+        dbname=f"{source_db} -> {target_db}"
+        self._log(f"RESUMING migration: {dbname} ...")
+        cancel_event=threading.Event(); proc_holder={}
+        def on_cancel(): cancel_event.set(); self._log("** Resume cancel requested ... **")
+        def on_stop():
+            cancel_event.set()
+            p=proc_holder.get('p')
+            if p:
+                try: p.kill()
+                except Exception: pass
+            self._log("** STOP - killing running pg process ... **")
+        def on_resolve(errors):
+            ntgt=dict(tgt); ntgt['db']=target_db
+            def rjob(): pw.log(f"=== Resolve: {self._resolve_migration_errors(ntgt, errors, pw.log)} fix(es) applied. ===")
+            self._run(rjob)
+        starter={'f':None}
+        pw=ProgressWindow(self.root, f"Resume Migration - {dbname}", on_cancel=on_cancel, on_resolve=on_resolve,
+                          on_stop=on_stop, on_start=lambda:(starter['f'] and starter['f']()))
+        st={'start':time.time(),'fin':True,'running':False}
+        def fmt(sec):
+            sec=int(max(0,sec)); h=sec//3600; m=(sec%3600)//60; s=sec%60
+            return (f"{h}h {m:02d}m" if h else (f"{m}m {s:02d}s" if m else f"{s}s"))
+        def progress(i,total,t):
+            self.root.after(0, lambda: (pw.set_time(f"Elapsed {fmt(time.time()-st['start'])}   |   table {i}/{total}"),
+                                        pw.status.config(text=f"copying {t[:80]}")))
+        def plog(m): self.root.after(0, lambda x=m: pw.log(x)); self._log(m)
+        def tick():
+            if st['fin']: return
+            pw.set_time(f"Elapsed {fmt(time.time()-st['start'])}   |   scanning tables ...")
+            self.root.after(1000, tick)
+        def job():
+            ok=migrate_database_resume(src, tgt, target_db, with_data, plog,
+                                       cancel=lambda: cancel_event.is_set(), progress=progress, proc_holder=proc_holder)
+            st['fin']=True; st['running']=False
+            if ok and not cancel_event.is_set():
+                self._clear_resume()
+                self.root.after(0, lambda: (pw.done("✔  Resume finished - migration complete", True),
+                                            self._check_resume_banner()))
+            elif cancel_event.is_set():
+                self.root.after(0, lambda: pw.done("■  Resume stopped (progress kept - click Start Migration to continue)", False))
+            else:
+                self.root.after(0, lambda: pw.done("✘  Resume did not complete - see log (or Start Migration to retry)", False))
+        def do_start():
+            if st['running']:
+                self._log("A resume is already running in this window."); return
+            st['running']=True; cancel_event.clear(); proc_holder.clear()
+            st.update({'start':time.time(),'fin':False})
+            def ui():
+                pw.errors.clear(); pw.errlbl.config(text="Errors: 0", fg='#7CFFB0')
+                pw.status.config(text="Working ...", foreground='#60AAE6')
+                pw.log("\n=== START resume ===")
+                pw.set_time("Elapsed 00:00   |   scanning tables ...")
+            self.root.after(0, ui)
+            self.root.after(300, tick)
+            self._run(job)
+        starter['f']=do_start
+        do_start()   # auto-start; the Start Migration button re-runs it
 
     def _conn(self,parent,title,deng,dport,dpwd=''):
         f=ttk.LabelFrame(parent,text=title,padding=6); v={}
         ttk.Label(f,text="Engine").grid(row=0,column=0,sticky='w')
         v['engine']=tk.StringVar(value=deng)
         ttk.Combobox(f,textvariable=v['engine'],values=ALL_ENGINES,width=16,state='readonly').grid(row=0,column=1,sticky='w')
-        for i,(lab,key,dv) in enumerate([('Host','host','localhost'),('Port','port',dport),('Database/Service','db','iepfa'),('User','user','iepfaadmin'),('Password','pwd',dpwd)],start=1):
+        for i,(lab,key,dv) in enumerate([('Host','host','localhost'),('Port','port',dport),('Database/Service','db',''),('User','user',''),('Password','pwd',dpwd)],start=1):
             ttk.Label(f,text=lab).grid(row=i,column=0,sticky='w')
             v[key]=tk.StringVar(value=dv)
             ttk.Entry(f,textvariable=v[key],width=34,show=('*' if key=='pwd' else '')).grid(row=i,column=1,sticky='w')
@@ -2081,11 +2934,24 @@ class App:
                 self.log.insert('end',m+"\n"); self.log.see('end')
                 self.act.configure(state='normal'); self.act.insert('end',m+"\n",self._act_tag(m)); self.act.see('end'); self.act.configure(state='disabled')
         except queue.Empty: pass
-        self.root.after(150,self._drain)
+        except Exception: pass   # never let a transient UI error (e.g. after sleep/resume) kill the log loop
+        try: self.root.after(150,self._drain)
+        except Exception: pass
     def _run(self,fn): threading.Thread(target=lambda:self._safe(fn),daemon=True).start()
     def _safe(self,fn):
         try: fn()
         except Exception as ex: self._log("ERROR: "+str(ex)); self._log(traceback.format_exc())
+    def _on_tk_error(self, exc, val, tb):
+        # a GUI callback threw (often a transient error right after the laptop wakes from sleep) ->
+        # log it quietly and keep running, instead of the default crash-traceback dialog.
+        try:
+            msg=str(val) or exc.__name__
+            self._log("UI note (recovered): "+msg)
+            low=msg.lower()
+            if any(w in low for w in ('closed','reset','broken pipe','timeout','ssl','connection')):
+                self._log("  (a connection dropped - likely the laptop slept or the tunnel blipped. "
+                          "Just click Connect / retry the action; connections are re-opened automatically.)")
+        except Exception: pass
     def _popask(self, title, msg):
         w=tk.Toplevel(self.root); w.withdraw(); w.attributes('-topmost', True)
         try: return messagebox.askyesno(title, msg, parent=w)
@@ -2131,23 +2997,42 @@ class App:
                 self._log(f"{which} ({cfg['engine']}): {'OK - file exists' if ok else 'file not set/found'}")
                 if not ok: return
             else:
+                # blank required fields are the #1 'can't connect' cause -> check them first, with a clear popup
+                missing=[lab for lab,k in [('Host','host'),('Port','port'),('Database/Service','db'),('User','user')]
+                         if not str(cfg.get(k,'')).strip()]
+                if not str(cfg.get('pwd','')).strip(): missing.append('Password')
+                if missing:
+                    msg=f"Fill in the {which} connection - missing: "+", ".join(missing)+".\n(Passwords are not saved between sessions - re-enter it.)"
+                    self._log(f"{which}: {msg}")
+                    self.root.after(0, lambda mm=msg: self._popinfo("Connect", mm)); return
                 try:
                     from sqlalchemy import text
                     e=make_engine(cfg)
                     with e.connect() as con: con.execute(text("SELECT 1"))
                     e.dispose(); self._log(f"{which} ({cfg['engine']}): connected OK")
+                    self._save_conns()                    # remember this working connection (no password)
                 except Exception as ex:
-                    self._log(f"{which} ({cfg['engine']}): FAIL - {ex}")
-                    m=str(ex).lower(); u=cfg.get('user',''); db=cfg.get('db','')
-                    if 'database' in m and 'does not exist' in m:
-                        if db and db!=db.lower():
-                            self._log(f"  HINT: PostgreSQL DATABASE names are CASE-SENSITIVE. Try database '{db.lower()}' (all lowercase) - e.g. 'postgres' or 'iepfa_full'.")
-                        else:
-                            self._log(f"  HINT: database '{db}' does not exist on this server. Check the Database/Service name (e.g. postgres, iepfa_full).")
-                    elif ('does not exist' in m or 'role' in m) and u and u!=u.lower():
-                        self._log(f"  HINT: PostgreSQL role/user names are CASE-SENSITIVE. Try user '{u.lower()}' (all lowercase).")
+                    emsg=str(ex); m=emsg.lower(); u=cfg.get('user',''); db=cfg.get('db',''); host=cfg.get('host','')
+                    self._log(f"{which} ({cfg['engine']}): FAIL - {emsg.splitlines()[0][:200]}")
+                    hint=""
                     if 'password authentication failed' in m:
-                        self._log("  HINT: wrong password, or this port belongs to a different server (e.g. an SSM tunnel).")
+                        hint=f"Password authentication failed - check the USER and PASSWORD for '{which}' (both are case-sensitive)."
+                    elif 'no password' in m:
+                        hint=f"No password supplied - type the PASSWORD in the {which} panel (not saved between sessions)."
+                    elif 'database' in m and 'does not exist' in m:
+                        hint=f"Database '{db}' does not exist on this server. Check the Database/Service name" + (f" - try lowercase '{db.lower()}'" if db and db!=db.lower() else "")+"."
+                    elif 'role' in m and 'does not exist' in m:
+                        hint=f"User/role '{u}' does not exist on this server" + (f" - try lowercase '{u.lower()}'" if u and u!=u.lower() else "")+"."
+                    elif any(w in m for w in ('timeout','timed out','could not connect','connection refused','could not translate host','network is unreachable','no route','name or service','operationalerror')):
+                        hint=(f"Cannot reach the server at {host}:{cfg.get('port')}.\n"
+                              "- Private AWS Aurora/RDS? Connect via your SSM tunnel: set Host to '127.0.0.1' (or 'localhost') and the tunnel's LOCAL port (e.g. 5432).\n"
+                              "- Otherwise verify the host/port, that the VPN/tunnel is up, and the DB is running.")
+                    elif 'ssl' in m:
+                        hint="The server may require SSL (Aurora usually allows non-SSL; if enforced, an SSL connection option is needed)."
+                    else:
+                        hint="Check the host, port, database, user and password. If it's a private Aurora/RDS endpoint, use the SSM tunnel (Host 127.0.0.1)."
+                    self._log("  HINT: "+hint.replace(chr(10),"  "))
+                    self.root.after(0, lambda h=hint: self._popinfo(f"{which} connection FAILED", h))
                     return
             if is_file_engine(cfg['engine']):
                 self.root.after(0, self.on_load if which=='SOURCE' else self.on_load_target)   # files: no schema
@@ -2408,9 +3293,12 @@ class App:
             def ui():
                 if not schemas:
                     self._popinfo("Migrate Object","No source schemas found. Connect the SOURCE database first."); return
-                cur=self.cbSrcSchema.get()          # default the dialog to the schema shown in the SOURCE panel
+                # if the user selected ONE object in the SOURCE list, pre-select it so ONLY that table migrates
+                selsrc=[self.lst.get(i) for i in self.lst.curselection()]
+                presel = selsrc[0] if len(selsrc)==1 and self._is_db_obj(selsrc[0]) else None
+                cur = (split_obj(presel)[0] if presel else None) or self.cbSrcSchema.get()  # default schema to the picked object's schema
                 slist=([cur]+[s for s in schemas if s!=cur]) if (cur and cur in schemas) else list(schemas)
-                dlg=MigrateObjectDialog(self.root, slist, obj_loader, check_cb, dtype_cb, tgt_schemas=tgt_schemas)
+                dlg=MigrateObjectDialog(self.root, slist, obj_loader, check_cb, dtype_cb, tgt_schemas=tgt_schemas, preselect=presel)
                 if not dlg.migrate: self._log("Migrate OBJECTS cancelled."); return
                 scope=dlg.scope
                 if not scope: self._log("No objects selected."); return
@@ -2425,8 +3313,21 @@ class App:
                         ok=pg_dump_restore(sc, tc, tc['db'], self._log, with_data=True, schemas=[dlg.schema])
                         self._log("=== migration finished ===" if ok else "=== migration had errors (see log) ===")
                     self._run(jobp); return
+                if pg2pg and same_schema:
+                    # SPECIFIC tables, same schema -> pg_dump -t each table = FULL fidelity
+                    # (columns + ALL indexes + constraints + defaults + owned sequences + DATA).
+                    tbls=[o for o in scope if '.' in o]
+                    if tbls:
+                        def jobt():
+                            self._log(f"=== MIGRATE OBJECT: {len(tbls)} table(s) via pg_dump/pg_restore -t (indexes/constraints/defaults/sequences + DATA - everything) ===")
+                            ok=pg_dump_restore(sc, tc, tc['db'], self._log, with_data=True, tables=tbls)
+                            self._log("=== migration finished ===" if ok else "=== migration had errors (see log) ===")
+                        self._run(jobt); return
+                # cross-schema rename / non-PG -> best-effort structure copy (SQLAlchemy reflection)
                 desc=f"{len(scope)} object(s):  '{dlg.schema}'  ->  destination schema '{dsch or dlg.schema}'"
-                def job(): self._log(f"=== MIGRATE OBJECT: {desc} ==="); migrate_objects(sc,tc,scope,dsch,self._log); self._log("=== migration finished ===")
+                def job():
+                    self._log(f"=== MIGRATE OBJECT: {desc} (structure via reflection; for full index fidelity keep the SAME schema so pg_dump is used) ===")
+                    migrate_objects(sc,tc,scope,dsch,self._log); self._log("=== migration finished ===")
                 self._run(job)
             self.root.after(0, ui)
         self._run(prep)
@@ -2600,6 +3501,42 @@ class App:
             self.root.after(0, ui)
         self._run(prep)
 
+    def _resolve_migration_errors(self, tgt_cfg, errors, log):
+        """Auto-fix common target-side migration errors: create any MISSING extensions / roles
+        (idempotent & safe). Returns the number of fixes applied."""
+        import re
+        from sqlalchemy import text
+        exts=set(); roles=set()
+        for e in errors:
+            for m in re.finditer(r'extension "([^"]+)"', e): exts.add(m.group(1))
+            m=re.search(r'role "([^"]+)" does not exist', e)
+            if m: roles.add(m.group(1))
+        if not exts and not roles:
+            log("No auto-fixable errors detected (looked for missing extensions / roles)."); return 0
+        log(f"Attempting to fix on target '{tgt_cfg.get('db')}': {len(exts)} extension(s), {len(roles)} role(s)...")
+        applied=0
+        eng=make_engine(tgt_cfg)
+        try:
+            for r in sorted(roles):
+                rr=r.replace("'","''")
+                try:
+                    with eng.begin() as c:
+                        c.execute(text(f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='{rr}') THEN CREATE ROLE \"{r}\" NOLOGIN; END IF; END $$;"))
+                    log(f"  OK: role '{r}' ensured"); applied+=1
+                except Exception as ex:
+                    log(f"  FAILED: role '{r}': {str(ex).splitlines()[0]}")
+            for x in sorted(exts):
+                try:
+                    with eng.begin() as c:
+                        c.execute(text(f'CREATE EXTENSION IF NOT EXISTS "{x}"'))
+                    log(f"  OK: extension '{x}' ensured"); applied+=1
+                except Exception as ex:
+                    log(f"  FAILED: extension '{x}': {str(ex).splitlines()[0]} (may not be installed on the server)")
+        except Exception as ex:
+            log(f"resolve error: {ex}")
+        finally: eng.dispose()
+        return applied
+
     def _start_db_migration(self, sc, tc, source_db, target_db, with_data, src_schema=None, dst_schema=None, obj_scope=None):
         dwhat="+ DATA" if with_data else "(no data)"
         if obj_scope:
@@ -2614,15 +3551,41 @@ class App:
             self._log("Database migration cancelled (No)."); return
         srcdb=dict(sc); srcdb['db']=source_db     # migrate the source database
         dbname=f"{source_db} -> {target_db}"
+        # save a resume record (no passwords) so an interrupted whole-DB migration can be continued
+        if not obj_scope:
+            keep=('engine','host','port','db','user')
+            self._save_resume({'status':'running',
+                               'src':{k:srcdb.get(k) for k in keep},
+                               'tgt':{k:tc.get(k) for k in keep},
+                               'source_db':source_db,'target_db':target_db,'with_data':with_data})
+            self.root.after(0, self._check_resume_banner)
         self._log(f"Starting DATABASE migration: {dbname} ...")
         import time, threading
-        cancel_event=threading.Event()
+        cancel_event=threading.Event(); proc_holder={}
         def on_cancel():
             cancel_event.set()
             self._log("** Cancel requested - stopping after the current object ... **")
             self.root.after(0, lambda: pw.status.config(text="cancelling - stopping after current object ..."))
-        pw=ProgressWindow(self.root, f"Migrate Database - {dbname}", on_cancel=on_cancel)
-        st={'done':0,'total':0,'start':time.time(),'fin':False,'cur':''}
+        def on_stop():
+            cancel_event.set()
+            p=proc_holder.get('p')
+            if p:
+                try: p.kill()
+                except Exception: pass
+            self._log("** STOP - killing the running pg_dump/pg_restore now ... **")
+            self.root.after(0, lambda: pw.status.config(text="STOPPED by user."))
+        def on_resolve(errors):
+            # auto-fix common target-side errors (missing extensions / roles), then advise re-run
+            ntgt=dict(tc); ntgt['db']=target_db
+            def rjob():
+                fixed=self._resolve_migration_errors(ntgt, errors, pw.log)
+                pw.log(f"=== Resolve finished: {fixed} fix(es) applied. If any were applied, click the migration again to re-run. ===")
+                self.root.after(0, lambda: pw.status.config(text=(f"Applied {fixed} fix(es) - re-run the migration." if fixed else "Nothing auto-fixable - see Check Errors."),))
+            self._run(rjob)
+        starter={'f':None}
+        pw=ProgressWindow(self.root, f"Migrate Database - {dbname}", on_cancel=on_cancel, on_resolve=on_resolve,
+                          on_stop=on_stop, on_start=lambda:(starter['f'] and starter['f']()))
+        st={'done':0,'total':0,'start':time.time(),'fin':True,'cur':'','running':False}
         def fmt(sec):
             sec=int(max(0,sec)); h=sec//3600; m=(sec%3600)//60; s=sec%60
             if h: return f"{h}h {m:02d}m"
@@ -2651,22 +3614,44 @@ class App:
                 pw.set_time(f"Elapsed {fmt(el)}    |    connecting to source / loading object list ...")
             if st['cur'] and not cancel_event.is_set(): pw.status.config(text=(st['cur'])[:95])
             self.root.after(1000, tick)
-        pw.set_time("Elapsed 00:00    |    connecting ...")
-        self.root.after(300, tick)
         schemas=[src_schema] if src_schema else None
         def job():
             plog(f"Connecting to source '{source_db}' and reading its object list (times out in ~15s if unreachable)...")
             ok=migrate_database(srcdb, tc, with_data, plog, cancel=lambda: cancel_event.is_set(), target_db=target_db,
-                                schemas=schemas, objects=obj_scope, dst_schema=dst_schema)
-            st['fin']=True
+                                schemas=schemas, objects=obj_scope, dst_schema=dst_schema, proc_holder=proc_holder)
+            st['fin']=True; st['running']=False
             el=time.time()-st['start']
             cancelled=cancel_event.is_set()
-            if cancelled: msg="■  Migration CANCELLED"; good=False
-            elif ok is False: msg="✘  Migration did NOT run - see log (source not loadable into PostgreSQL)"; good=False
+            if cancelled: msg="■  Migration CANCELLED  (click Start Migration to run again)"; good=False
+            elif ok is False: msg="✘  Migration did NOT run - see log (or Resolve Errors, then Start Migration)"; good=False
             else: msg=f"✔  Database '{dbname}' migration finished"; good=True
+            if good and not obj_scope:
+                self._clear_resume()   # completed -> no resume needed
+                self.root.after(0, self._check_resume_banner)
             self.root.after(0, lambda: (pw.set_time(f"{'Finished' if good else 'Stopped'} after {fmt(el)}    |    {st['done']} steps done"),
                                          pw.done(msg, good)))
-        self._run(job)
+        def do_start():
+            if st['running']:
+                self._log("A migration is already running in this window."); return
+            st['running']=True; cancel_event.clear(); proc_holder.clear()
+            st.update({'done':0,'total':0,'start':time.time(),'fin':False,'cur':''})
+            # re-arm the resume record for this (re)run
+            if not obj_scope:
+                keep=('engine','host','port','db','user')
+                self._save_resume({'status':'running','src':{k:srcdb.get(k) for k in keep},
+                                   'tgt':{k:tc.get(k) for k in keep},
+                                   'source_db':source_db,'target_db':target_db,'with_data':with_data})
+                self.root.after(0, self._check_resume_banner)
+            def ui():
+                pw.errors.clear(); pw.errlbl.config(text="Errors: 0", fg='#7CFFB0')
+                pw.status.config(text="Working ...", foreground='#60AAE6')
+                pw.log("\n=== START migration ===")
+                pw.set_time("Elapsed 00:00    |    connecting ...")
+            self.root.after(0, ui)
+            self.root.after(300, tick)
+            self._run(job)
+        starter['f']=do_start
+        do_start()   # auto-start the first run; the Start Migration button re-runs it
 
     def on_compare(self, mode):
         sc=self._cfg(self.src); tc=self._cfg(self.tgt)
